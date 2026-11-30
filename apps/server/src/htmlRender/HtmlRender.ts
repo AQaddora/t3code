@@ -442,29 +442,36 @@ const inlineLocalImages = Effect.fn("HtmlRender.inlineLocalImages")(function* (
         });
   const inRoots = (filePath: string) =>
     realRoots !== undefined && realRoots.some((root) => isWithinRoot(pathService, filePath, root));
-  const isFile = (filePath: string) =>
+  const fileSize = (filePath: string) =>
     fileSystem.stat(filePath).pipe(
-      Effect.map((info) => info.type === "File"),
-      Effect.orElseSucceed(() => false),
+      Effect.map((info) => (info.type === "File" ? Number(info.size) : undefined)),
+      Effect.orElseSucceed(() => undefined),
     );
   // The first spelling that names a file is the one read, so that is the one confined.
   const locate = Effect.fn(function* (path: string) {
     const candidates = filePathCandidatesFor(path);
     if (realRoots === undefined) {
       for (const filePath of candidates) {
-        if (yield* isFile(filePath)) return { path, filePath, outside: false };
+        const size = yield* fileSize(filePath);
+        if (size !== undefined) return { path, filePath, size, outside: false };
       }
-      return { path, filePath: undefined, outside: false };
+      return { path, filePath: undefined, size: undefined, outside: false };
     }
     // The spelling as written goes to realpath first, so `link/..` leaves where the link points,
-    // as the filesystem reads it, rather than where the text would.
-    const resolved = yield* Effect.forEach(candidates, (raw) =>
-      canonical(pathService.isAbsolute(raw) ? raw : pathService.resolve(raw)),
+    // as the filesystem reads it, rather than where the text would. Only a spelling realpath
+    // resolves is read; the folder-by-folder fallback only places a missing image.
+    const absolute = candidates.map((raw) =>
+      pathService.isAbsolute(raw) ? raw : pathService.resolve(raw),
     );
-    for (const filePath of resolved) {
-      if (yield* isFile(filePath)) return { path, filePath, outside: !inRoots(filePath) };
+    for (const raw of absolute) {
+      const filePath = yield* onDiskPath(raw);
+      if (filePath !== null && (yield* fileSize(filePath)) !== undefined) {
+        // The size that counts is the opened file's, read below.
+        return { path, filePath, size: undefined, outside: !inRoots(filePath) };
+      }
     }
-    return { path, filePath: undefined, outside: !resolved.every(inRoots) };
+    const resolved = yield* Effect.forEach(absolute, canonical);
+    return { path, filePath: undefined, size: undefined, outside: !resolved.every(inRoots) };
   });
   const located = yield* Effect.forEach(
     [...new Set(references.map((reference) => reference.path))],
@@ -473,24 +480,15 @@ const inlineLocalImages = Effect.fn("HtmlRender.inlineLocalImages")(function* (
   );
   const outside = located.filter((file) => file.outside).map((file) => file.path);
   if (outside.length > 0) return yield* new HtmlRenderImagesOutsideRootsError({ paths: outside });
-  const sizeOf = (filePath: string | undefined): Effect.Effect<number | undefined> => {
-    if (filePath === undefined) return Effect.undefined;
-    if (realRoots !== undefined) {
-      return confinedImageSize(filePath, inRoots).pipe(Effect.orElseSucceed(() => undefined));
-    }
-    return fileSystem.stat(filePath).pipe(
-      Effect.map((info) => (info.type === "File" ? Number(info.size) : undefined)),
-      Effect.orElseSucceed(() => undefined),
-    );
-  };
   const files = yield* Effect.forEach(
     located,
     (file) =>
-      Effect.map(sizeOf(file.filePath), (size) => ({
-        path: file.path,
-        filePath: file.filePath,
-        size,
-      })),
+      realRoots === undefined || file.filePath === undefined
+        ? Effect.succeed(file)
+        : Effect.map(
+            confinedImageSize(file.filePath, inRoots).pipe(Effect.orElseSucceed(() => undefined)),
+            (size) => ({ ...file, size }),
+          ),
     { concurrency: 8 },
   );
   const oversized = files.find((file) => file.size !== undefined && file.size > MAX_IMAGE_BYTES);

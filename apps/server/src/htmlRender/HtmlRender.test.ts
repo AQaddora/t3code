@@ -350,7 +350,9 @@ describe("HtmlRender", () => {
         expect(yield* htmlRender.prepare(both, { imageRoots: [workspace] })).not.toContain(
           directory,
         );
-        // `link/..` leaves the folder the link points into, as the filesystem reads it.
+        // `link/..` leaves the folder the link points into, as the filesystem reads it. Windows
+        // resolves `..` in the text before it follows links, so there it is the text's folder.
+        const lexicalDotDot = HostProcess.Platform.defaultValue() === "win32";
         const reports = path.join(workspace, "reports");
         yield* fileSystem.makeDirectory(path.join(reports, "daily"), { recursive: true });
         const reportsChart = new Uint8Array([...PNG_BYTES, 1]);
@@ -362,7 +364,16 @@ describe("HtmlRender", () => {
           yield* htmlRender.prepare(`<img src="${alias}/../chart.png">`, {
             imageRoots: [workspace],
           }),
-        ).toContain(Base64.encode(reportsChart));
+        ).toContain(`base64,${Base64.encode(lexicalDotDot ? PNG_BYTES : reportsChart)}"`);
+        // A `..` after a folder that does not exist names no file on POSIX, though the text would.
+        const throughMissing = htmlRender.prepare(`<img src="${workspace}/gone/../chart.png">`, {
+          imageRoots: [workspace],
+        });
+        if (lexicalDotDot) {
+          expect(yield* throughMissing).toContain(`base64,${Base64.encode(PNG_BYTES)}"`);
+        } else {
+          expect((yield* Effect.flip(throughMissing))._tag).toBe("HtmlRenderImagesNotFoundError");
+        }
 
         // A missing image under the root's other spelling is missing, not outside.
         const missing = yield* htmlRender
