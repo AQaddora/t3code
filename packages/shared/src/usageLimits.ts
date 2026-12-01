@@ -811,7 +811,8 @@ export interface ResetCreditChoice {
   readonly summary: string;
   readonly actionLabel: string;
   readonly confirmDescription: string;
-  readonly availableCount: number;
+  /** False when none is left or the provider won't take it yet; clients then hide the action. */
+  readonly canUse: boolean;
   readonly input: ProviderConsumeResetCreditInput;
 }
 

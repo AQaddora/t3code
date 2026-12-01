@@ -1336,6 +1336,8 @@
   "1b503134018285f4": "{days} d {hours} h",
   "164c674cf062933a": "{label} · quedan {count} · caduca en {expires}",
   "9c82c39589c23938": "{label} · quedan {count}",
+  "520cf6949bb227d1": "{label} · quedan {count} · caduca en {expires} · aún no se puede usar",
+  "8253a36bdf113624": "{label} · quedan {count} · aún no se puede usar",
   "ea4eaa756c937d3a": "Usar",
   "62fe380944ff5a47": "{label}: {description} No se puede deshacer.",
   "fc7f69efcfa6fa32": "No hay créditos de restablecimiento acumulados",

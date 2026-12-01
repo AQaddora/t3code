@@ -1339,6 +1339,8 @@
   "1b503134018285f4": "{days} T. {hours} Std.",
   "164c674cf062933a": "{label} · noch {count} · läuft ab in {expires}",
   "9c82c39589c23938": "{label} · noch {count}",
+  "520cf6949bb227d1": "{label} · noch {count} · läuft ab in {expires} · noch nicht nutzbar",
+  "8253a36bdf113624": "{label} · noch {count} · noch nicht nutzbar",
   "ea4eaa756c937d3a": "Einlösen",
   "62fe380944ff5a47": "{label}: {description} Dies kann nicht rückgängig gemacht werden.",
   "fc7f69efcfa6fa32": "Keine Reset-Guthaben angespart",

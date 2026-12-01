@@ -1336,6 +1336,8 @@
   "1b503134018285f4": "{days}일 {hours}시간",
   "164c674cf062933a": "{label} · {count}개 남음 · {expires} 후 만료",
   "9c82c39589c23938": "{label} · {count}개 남음",
+  "520cf6949bb227d1": "{label} · {count}개 남음 · {expires} 후 만료 · 아직 사용할 수 없음",
+  "8253a36bdf113624": "{label} · {count}개 남음 · 아직 사용할 수 없음",
   "ea4eaa756c937d3a": "사용",
   "62fe380944ff5a47": "{label}: {description} 이 작업은 되돌릴 수 없습니다.",
   "fc7f69efcfa6fa32": "적립된 초기화 크레딧 없음",

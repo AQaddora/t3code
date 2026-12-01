@@ -133,21 +133,22 @@ export function claudeResetCreditsToContract(
 ): ServerProviderResetCredits | undefined {
   const parsed = decodeCedarEmber(block);
   if (Option.isNone(parsed) || !parsed.value.eligible) return undefined;
-  const live = (parsed.value.grants ?? [])
+  // Claude marks some banked grants not usable yet, such as a full reset before you reach a limit.
+  // They stay listed so a reset never looks spent; without a next grant, Claude takes none.
+  const banked = (parsed.value.grants ?? [])
     .flatMap((raw) => Option.toArray(decodeGrant(raw)))
     .filter(
       (grant) =>
-        !grant.paused &&
-        grant.usable_now &&
-        (grant.ends_at == null || isFutureTimestamp(grant.ends_at, nowMs)),
+        !grant.paused && (grant.ends_at == null || isFutureTimestamp(grant.ends_at, nowMs)),
     );
-  const next = live.find((grant) => grant.id === parsed.value.next_grant_id);
+  const next = banked.find((grant) => grant.usable_now && grant.id === parsed.value.next_grant_id);
+  const usable = (grant: typeof Grant.Type) => next !== undefined && grant.usable_now === true;
   const expiresAt = (grant: typeof Grant.Type | undefined) => {
     const at = grant?.ends_at ? DateTime.make(grant.ends_at) : Option.none();
     return Option.isSome(at) ? DateTime.formatIso(at.value) : undefined;
   };
   const byKind = new Map<ResetKind, Array<typeof Grant.Type>>();
-  for (const grant of live) {
+  for (const grant of banked) {
     if (grant.resets_left === 0) continue;
     const kind = grantKind(grant);
     byKind.set(kind, [...(byKind.get(kind) ?? []), grant]);
@@ -155,7 +156,7 @@ export function claudeResetCreditsToContract(
   const options = (Object.keys(RESET_KINDS) as Array<ResetKind>).flatMap(
     (kind): Array<ServerProviderResetCreditOption> => {
       const grants = byKind.get(kind);
-      const target = grants?.[0];
+      const target = grants?.find(usable) ?? grants?.[0];
       if (!grants || !target) return [];
       const optionExpiresAt = expiresAt(target);
       return [
@@ -164,16 +165,17 @@ export function claudeResetCreditsToContract(
           ...RESET_KINDS[kind],
           availableCount: grants.reduce((sum, grant) => sum + grant.resets_left, 0),
           ...(optionExpiresAt ? { expiresAt: optionExpiresAt } : {}),
+          ...(usable(target) ? {} : { usableNow: false }),
         },
       ];
     },
   );
   const nextExpiresAt = expiresAt(next);
   return {
-    availableCount: next ? live.reduce((sum, grant) => sum + grant.resets_left, 0) : 0,
+    availableCount: options.reduce((sum, option) => sum + option.availableCount, 0),
     ...(nextExpiresAt ? { nextExpiresAt } : {}),
     ...(next ? { nextCreditId: next.id } : {}),
-    ...(next ? { options } : {}),
+    ...(options.length > 0 ? { options } : {}),
   };
 }
 

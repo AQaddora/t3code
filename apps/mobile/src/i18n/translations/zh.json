@@ -1336,6 +1336,8 @@
   "1b503134018285f4": "{days} 天 {hours} 小时",
   "164c674cf062933a": "{label} · 剩余 {count} 个 · {expires} 后过期",
   "9c82c39589c23938": "{label} · 剩余 {count} 次",
+  "520cf6949bb227d1": "{label} · 剩余 {count} 个 · {expires} 后过期 · 暂不可用",
+  "8253a36bdf113624": "{label} · 剩余 {count} 个 · 暂不可用",
   "ea4eaa756c937d3a": "使用",
   "62fe380944ff5a47": "{label}：{description} 此操作无法撤销。",
   "fc7f69efcfa6fa32": "没有已累积的重置额度",

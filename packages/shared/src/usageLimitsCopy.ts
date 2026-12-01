@@ -167,11 +167,21 @@ export function resetCreditChoices(
     return credits.options.map((option) => {
       const expires = expiresIn(option.expiresAt);
       const values = { label: option.label, count: option.availableCount };
+      const waiting = option.usableNow === false;
       return {
         key: option.creditId,
-        summary: expires
-          ? resolve(msg("{label} · {count} left · expires in {expires}", { ...values, expires }))
-          : resolve(msg("{label} · {count} left", values)),
+        summary: waiting
+          ? expires
+            ? resolve(
+                msg("{label} · {count} left · expires in {expires} · can't be used yet", {
+                  ...values,
+                  expires,
+                }),
+              )
+            : resolve(msg("{label} · {count} left · can't be used yet", values))
+          : expires
+            ? resolve(msg("{label} · {count} left · expires in {expires}", { ...values, expires }))
+            : resolve(msg("{label} · {count} left", values)),
         actionLabel: resolve(msg("Use", { $context: "button that redeems a reset credit" })),
         confirmDescription: resolve(
           msg("{label}: {description} This cannot be undone.", {
@@ -179,7 +189,7 @@ export function resetCreditChoices(
             description: option.description,
           }),
         ),
-        availableCount: option.availableCount,
+        canUse: option.availableCount > 0 && !waiting,
         input: { ...input, creditId: option.creditId },
       };
     });
@@ -215,7 +225,7 @@ export function resetCreditChoices(
           "This redeems one credit on your account and clears the current rate-limit windows. It cannot be undone.",
         ),
       ),
-      availableCount: count,
+      canUse: count > 0,
       input,
     },
   ];

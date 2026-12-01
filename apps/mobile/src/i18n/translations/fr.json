@@ -1336,6 +1336,8 @@
   "1b503134018285f4": "{days} j {hours} h",
   "164c674cf062933a": "{label} · {count} restants · expire dans {expires}",
   "9c82c39589c23938": "{label} · {count} restants",
+  "520cf6949bb227d1": "{label} · {count} restants · expire dans {expires} · pas encore utilisable",
+  "8253a36bdf113624": "{label} · {count} restants · pas encore utilisable",
   "ea4eaa756c937d3a": "Utiliser",
   "62fe380944ff5a47": "{label} : {description} Cette action est irréversible.",
   "fc7f69efcfa6fa32": "Aucun crédit de réinitialisation en réserve",

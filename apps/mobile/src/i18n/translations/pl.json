@@ -1336,6 +1336,8 @@
   "1b503134018285f4": "{days} dni {hours} godz.",
   "164c674cf062933a": "{label} · pozostało {count} · wygasa za {expires}",
   "9c82c39589c23938": "{label} · pozostało {count}",
+  "520cf6949bb227d1": "{label} · pozostało {count} · wygasa za {expires} · jeszcze nie można użyć",
+  "8253a36bdf113624": "{label} · pozostało {count} · jeszcze nie można użyć",
   "ea4eaa756c937d3a": "Użyj",
   "62fe380944ff5a47": "{label}: {description} Tego nie można cofnąć.",
   "fc7f69efcfa6fa32": "Brak odłożonych kredytów resetu",

@@ -1336,6 +1336,8 @@
   "1b503134018285f4": "{days}d {hours}h",
   "164c674cf062933a": "{label} · {count} restantes · expira em {expires}",
   "9c82c39589c23938": "{label} · {count} restantes",
+  "520cf6949bb227d1": "{label} · {count} restantes · expira em {expires} · ainda não pode ser usado",
+  "8253a36bdf113624": "{label} · {count} restantes · ainda não pode ser usado",
   "ea4eaa756c937d3a": "Usar",
   "62fe380944ff5a47": "{label}: {description} Isso não pode ser desfeito.",
   "fc7f69efcfa6fa32": "Nenhum crédito de redefinição guardado",

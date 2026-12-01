@@ -359,7 +359,7 @@ export function ResetCredits({
       {resetCreditChoices(credits, input, now, false, m).map((choice) => (
         <div key={choice.key} className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span className="tabular-nums">{choice.summary}</span>
-          {choice.availableCount > 0 ? (
+          {choice.canUse ? (
             <Button
               size="xs"
               variant="outline"

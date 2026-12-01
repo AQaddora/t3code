@@ -1339,6 +1339,8 @@
   "1b503134018285f4": "{days}d {hours}h",
   "164c674cf062933a": "{label} · {count} left · expires in {expires}",
   "9c82c39589c23938": "{label} · {count} left",
+  "520cf6949bb227d1": "{label} · {count} left · expires in {expires} · can't be used yet",
+  "8253a36bdf113624": "{label} · {count} left · can't be used yet",
   "ea4eaa756c937d3a": "Use",
   "62fe380944ff5a47": "{label}: {description} This cannot be undone.",
   "fc7f69efcfa6fa32": "No reset credits banked",

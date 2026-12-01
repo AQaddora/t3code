@@ -30,6 +30,8 @@ export const ServerProviderResetCreditOption = Schema.Struct({
   description: TrimmedNonEmptyString,
   availableCount: NonNegativeInt,
   expiresAt: Schema.optional(IsoDateTime),
+  /** False when the reset is banked but the provider won't take it yet; clients don't offer it. */
+  usableNow: Schema.optional(Schema.Boolean),
 });
 export type ServerProviderResetCreditOption = typeof ServerProviderResetCreditOption.Type;
 
