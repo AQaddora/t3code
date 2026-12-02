@@ -4037,4 +4037,70 @@ describe("EnvironmentSupervisor speculative warm resume and keep-alive eviction"
         expect(yield* Ref.get(harness.releaseCount)).toBe(1);
       }).pipe(Effect.provide(TestClock.layer())),
   );
+
+  it.effect(
+    "notifies perf probe on initial connect and seamless speculative adoption without UI phase flash",
+    () =>
+      Effect.gen(function* () {
+        const connected: Array<readonly [string, number]> = [];
+        const previousProbe = (globalThis as { __t3PerfProbe?: unknown }).__t3PerfProbe;
+        (
+          globalThis as {
+            __t3PerfProbe?: { onEnvironmentConnected: (id: string, generation: number) => void };
+          }
+        ).__t3PerfProbe = {
+          onEnvironmentConnected: (id, generation) => {
+            connected.push([id, generation]);
+          },
+        };
+        return yield* Effect.gen(function* () {
+          let probePass = true;
+          const harness = yield* makeHarness({
+            prepare: (attempt, target) =>
+              attempt === 2
+                ? Effect.sleep("80 millis").pipe(Effect.as(preparedFor(target)))
+                : Effect.succeed(preparedFor(target)),
+            probe: () => Effect.suspend(() => (probePass ? Effect.void : Effect.never)),
+          });
+          const supervisor = yield* EnvironmentSupervisor.make(RELAY_ENTRY, {
+            initiallyDesired: true,
+          }).pipe(Effect.provide(harness.dependencies));
+
+          yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+          expect(connected).toEqual([[RELAY_ENTRY.target.environmentId, 1]]);
+
+          // A healthy wake probe keeps the existing session and does not emit a reconnect mark.
+          yield* harness.wake("application-active-probe");
+          yield* TestClock.adjust("50 millis");
+          expect(connected).toEqual([[RELAY_ENTRY.target.environmentId, 1]]);
+
+          // A blackholed wake races speculative replacement; nothing emits until adoption completes.
+          probePass = false;
+          yield* harness.wake("application-active-probe");
+          yield* TestClock.adjust("120 millis");
+          yield* TestClock.adjust("79 millis");
+          expect(connected).toEqual([[RELAY_ENTRY.target.environmentId, 1]]);
+
+          yield* TestClock.adjust("1 millis");
+          yield* awaitState(
+            supervisor.state,
+            (state) => state.phase === "connected" && state.generation === 2,
+          );
+          expect(connected).toEqual([
+            [RELAY_ENTRY.target.environmentId, 1],
+            [RELAY_ENTRY.target.environmentId, 2],
+          ]);
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (previousProbe === undefined) {
+                delete (globalThis as { __t3PerfProbe?: unknown }).__t3PerfProbe;
+              } else {
+                (globalThis as { __t3PerfProbe?: unknown }).__t3PerfProbe = previousProbe;
+              }
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
 });

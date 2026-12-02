@@ -48,6 +48,16 @@ import {
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 import { followStreamInEnvironment } from "./runtime.ts";
 
+interface GlobalShellPerfProbe {
+  readonly onShellSynchronized?: (environmentId: string) => void;
+}
+
+function notifyShellSynchronized(environmentId: string): void {
+  (
+    globalThis as { readonly __t3PerfProbe?: GlobalShellPerfProbe }
+  ).__t3PerfProbe?.onShellSynchronized?.(environmentId);
+}
+
 export type EnvironmentShellStatus = "empty" | "cached" | "synchronizing" | "live";
 
 export interface EnvironmentShellState {
@@ -434,6 +444,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     let next = initial;
     let receivedAuthoritativeSnapshot = false;
     let snapshotRequired = false;
+    let synchronized = false;
     let receivedProjectIdentities: string | undefined = httpProjectIdentities;
     let invalidatedProjectIdentities = false;
     let deltas: Array<ShellStreamEvent> = [];
@@ -493,6 +504,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       if (item.kind === "synchronized") {
         waiting = false;
         if (Option.isSome(next.snapshot)) {
+          synchronized = true;
           next = {
             ...next,
             status: "live",
@@ -609,6 +621,17 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         latestLive,
         Option.some({ snapshot: next.snapshot.value, origin: nextOrigin }),
       );
+    }
+    if (
+      synchronized &&
+      !snapshotRequired &&
+      next.status === "live" &&
+      Option.isSome(next.snapshot) &&
+      Option.isNone(next.error)
+    ) {
+      yield* Effect.sync(() => {
+        notifyShellSynchronized(environmentId);
+      });
     }
     if (next !== initial) {
       yield* SubscriptionRef.set(state, next);

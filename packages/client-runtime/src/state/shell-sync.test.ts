@@ -26,6 +26,7 @@ import {
   AVAILABLE_CONNECTION_STATE,
   PrimaryConnectionTarget,
   type PreparedConnection,
+  type SupervisorConnectionState,
 } from "../connection/model.ts";
 import * as ConnectionWakeups from "../connection/wakeups.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
@@ -2478,6 +2479,132 @@ describe("environment shell cold start", () => {
         const pipelined = yield* Queue.take(subscriptions);
         expect(pipelined.input).toEqual({ ...FAMILY_FLAGS, requestCompletionMarker: true });
         expect(httpLoads).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "notifies perf probe when shell synchronized completes on initial sync and seamless replacement session",
+    () =>
+      Effect.gen(function* () {
+        const synced: Array<string> = [];
+        const previousProbe = (globalThis as { __t3PerfProbe?: unknown }).__t3PerfProbe;
+        (
+          globalThis as {
+            __t3PerfProbe?: { onShellSynchronized: (environmentId: string) => void };
+          }
+        ).__t3PerfProbe = {
+          onShellSynchronized: (environmentId) => {
+            synced.push(environmentId);
+          },
+        };
+        return yield* Effect.gen(function* () {
+          const subscriptions = yield* Queue.unbounded<{
+            readonly events: Queue.Queue<OrchestrationV2ShellStreamItem>;
+          }>();
+          const makeSession = () =>
+            ({
+              initialConfig: Effect.succeed({
+                environment: FAMILY_DESCRIPTOR,
+                ...FAMILY_FLAGS,
+              }),
+              ready: Effect.void,
+              closed: Effect.never,
+              client: {
+                [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () =>
+                  Stream.unwrap(
+                    Effect.gen(function* () {
+                      const events = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+                      yield* Queue.offer(subscriptions, { events });
+                      return Stream.fromQueue(events);
+                    }),
+                  ),
+              } as unknown as WsRpcProtocolClient,
+            }) as unknown as RpcSession.RpcSession;
+
+          const firstSession = makeSession();
+          const replacementSession = makeSession();
+          const sessionRef = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
+            Option.some(firstSession),
+          );
+          const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+            target: TARGET,
+            state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+              ...AVAILABLE_CONNECTION_STATE,
+              desired: true,
+              phase: "connected",
+              generation: 1,
+            }),
+            session: sessionRef,
+            prepared: yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(
+              Option.some({ ...PREPARED, descriptor: FAMILY_DESCRIPTOR }),
+            ),
+            connect: Effect.void,
+            disconnect: Effect.void,
+            retryNow: Effect.void,
+          });
+
+          const shellState = yield* makeEnvironmentShellState().pipe(
+            Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+            Effect.provideService(
+              Persistence.EnvironmentCacheStore,
+              Persistence.EnvironmentCacheStore.of({
+                loadShell: () => Effect.succeedNone,
+                saveShell: () => Effect.void,
+                loadThread: () => Effect.succeedNone,
+                saveThread: () => Effect.void,
+                removeThread: () => Effect.void,
+                loadServerConfig: () => Effect.succeedNone,
+                saveServerConfig: () => Effect.void,
+                loadVcsRefs: () => Effect.succeedNone,
+                saveVcsRefs: () => Effect.void,
+                removeVcsRefs: () => Effect.void,
+                clearVcsRefs: () => Effect.void,
+                clear: () => Effect.void,
+              }),
+            ),
+            Effect.provideService(
+              ShellSnapshotLoader.ShellSnapshotLoader,
+              ShellSnapshotLoader.ShellSnapshotLoader.of({ load: () => Effect.succeedNone }),
+            ),
+          );
+
+          const first = yield* Queue.take(subscriptions);
+          yield* Queue.offerAll(first.events, [
+            { kind: "snapshot", snapshot: v2ShellSnapshot },
+            { kind: "synchronized" },
+          ]);
+          yield* SubscriptionRef.changes(shellState).pipe(
+            Stream.filter((state) => state.status === "live"),
+            Stream.runHead,
+          );
+          expect(synced).toEqual([TARGET.environmentId]);
+
+          // Seamless speculative replacement swaps Some(s1) -> Some(s2) directly.
+          yield* SubscriptionRef.set(sessionRef, Option.some(replacementSession));
+          const second = yield* Queue.take(subscriptions);
+          // Nothing emits before the server's synchronized marker arrives.
+          expect(synced).toEqual([TARGET.environmentId]);
+          yield* Queue.offer(second.events, { kind: "synchronized" });
+          yield* SubscriptionRef.changes(shellState).pipe(
+            Stream.filter(
+              (state) =>
+                state.status === "live" &&
+                state.commandHistory?.synchronizedSession === replacementSession,
+            ),
+            Stream.runHead,
+          );
+          expect(synced).toEqual([TARGET.environmentId, TARGET.environmentId]);
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (previousProbe === undefined) {
+                delete (globalThis as { __t3PerfProbe?: unknown }).__t3PerfProbe;
+              } else {
+                (globalThis as { __t3PerfProbe?: unknown }).__t3PerfProbe = previousProbe;
+              }
+            }),
+          ),
+        );
       }),
   );
 });

@@ -3261,4 +3261,65 @@ describe("EnvironmentThreads", () => {
         expect(live.sequence).toBe(CACHED_SNAPSHOT_SEQUENCE + 5);
       }),
   );
+
+  it.effect(
+    "notifies perf probe when thread synchronized completes on initial sync and warm resume even with unchanged message count",
+    () =>
+      Effect.gen(function* () {
+        const synced: Array<readonly [string, string, number]> = [];
+        const previousProbe = (globalThis as { __t3PerfProbe?: unknown }).__t3PerfProbe;
+        (
+          globalThis as {
+            __t3PerfProbe?: {
+              onThreadSynchronized: (
+                environmentId: string,
+                threadId: string,
+                messageCount: number,
+              ) => void;
+            };
+          }
+        ).__t3PerfProbe = {
+          onThreadSynchronized: (environmentId, threadId, messageCount) => {
+            synced.push([environmentId, threadId, messageCount]);
+          },
+        };
+        return yield* Effect.gen(function* () {
+          const harness = yield* makeHarness({
+            completionMarker: true,
+            socketSnapshots: true,
+          });
+
+          yield* awaitSubscriptionCount(harness, 1);
+          yield* Queue.offerAll(harness.inputs, [snapshot(BASE_PROJECTION, 10), synchronized()]);
+          yield* awaitThreadState(harness.observed, (value) => value.status === "live");
+          expect(synced).toEqual([
+            [TARGET.environmentId, THREAD_ID, BASE_PROJECTION.messages.length],
+          ]);
+
+          // Seamless speculative replacement swaps Some(s1) -> Some(s2) with 0 new messages.
+          yield* harness.replaceSession;
+          yield* awaitSubscriptionCount(harness, 2);
+          // Nothing emits before the server's synchronized marker arrives.
+          expect(synced).toEqual([
+            [TARGET.environmentId, THREAD_ID, BASE_PROJECTION.messages.length],
+          ]);
+          yield* Queue.offer(harness.inputs, synchronized());
+          yield* awaitThreadState(harness.observed, (value) => value.status === "live");
+          expect(synced).toEqual([
+            [TARGET.environmentId, THREAD_ID, BASE_PROJECTION.messages.length],
+            [TARGET.environmentId, THREAD_ID, BASE_PROJECTION.messages.length],
+          ]);
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (previousProbe === undefined) {
+                delete (globalThis as { __t3PerfProbe?: unknown }).__t3PerfProbe;
+              } else {
+                (globalThis as { __t3PerfProbe?: unknown }).__t3PerfProbe = previousProbe;
+              }
+            }),
+          ),
+        );
+      }),
+  );
 });

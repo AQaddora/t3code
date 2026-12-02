@@ -140,8 +140,23 @@ mark("js-start");
 timelineMark = mark;
 
 const lastSync = new Map<string, string>();
+const lastSampledSync = new Map<string, string>();
+const directSyncSeen = new Set<string>();
 function markChange(key: string, value: string) {
   if (lastSync.get(key) === value) return;
+  lastSync.set(key, value);
+  mark(`${key}:${value}`);
+}
+function recordSampledSync(key: string, value: string, isCompletion: boolean) {
+  if (lastSampledSync.get(key) === value) return;
+  lastSampledSync.set(key, value);
+  // Skip duplicating a completion mark that a direct sync hook already recorded before this rAF.
+  if (isCompletion && directSyncSeen.has(key) && lastSync.get(key) === value) return;
+  lastSync.set(key, value);
+  mark(`${key}:${value}`);
+}
+function recordDirectSyncCompletion(key: string, value: string) {
+  directSyncSeen.add(key);
   lastSync.set(key, value);
   mark(`${key}:${value}`);
 }
@@ -185,6 +200,20 @@ function updateCatalogCache(val: unknown) {
   for (const [envId, entry] of catalog.entries) {
     if (entry?.enabled && entry.unsupportedReason === undefined) enabledEnvIds.add(envId);
   }
+}
+
+function isEnabledEnvironment(environmentId: string): boolean {
+  if (observedRegistry !== null) {
+    const nodes = observedRegistry.getNodes();
+    if (cachedCatalogKey !== null) {
+      const cachedNode = nodes.get(cachedCatalogKey) as { readonly _value?: unknown } | undefined;
+      if (cachedNode !== undefined) updateCatalogCache(cachedNode._value);
+      else rebuildSyncNodeIndex(nodes);
+    } else if (nodes.size !== cachedNodeMapSize) {
+      rebuildSyncNodeIndex(nodes);
+    }
+  }
+  return !cachedCatalogReady || enabledEnvIds.has(environmentId);
 }
 
 function rebuildSyncNodeIndex(nodes: ReadonlyMap<unknown, unknown>) {
@@ -254,10 +283,10 @@ function sampleSync() {
     const val = entry.node._value;
     if (entry.kind === "presentation") {
       if (cachedCatalogReady && !enabledEnvIds.has(entry.id)) continue;
-      const phase = (
-        val as { readonly connection?: { readonly phase?: string } } | null | undefined
-      )?.connection?.phase;
-      markChange(`connection:${entry.id}`, phase ?? "none");
+      const phase =
+        (val as { readonly connection?: { readonly phase?: string } } | null | undefined)
+          ?.connection?.phase ?? "none";
+      recordSampledSync(`connection:${entry.id}`, phase, phase === "connected");
       continue;
     }
     if (entry.kind === "shell-state") {
@@ -265,14 +294,14 @@ function sampleSync() {
       const status = (val as { readonly status?: unknown } | null | undefined)?.status;
       if (typeof status === "string") {
         seenShellStateEnvs.add(entry.id);
-        markChange(`shell:${entry.id}`, status);
+        recordSampledSync(`shell:${entry.id}`, status, status === "live");
       }
       continue;
     }
     if (entry.kind === "shell-status") {
       if (cachedCatalogReady && !enabledEnvIds.has(entry.id)) continue;
       if (!seenShellStateEnvs.has(entry.id) && typeof val === "string") {
-        markChange(`shell:${entry.id}`, val);
+        recordSampledSync(`shell:${entry.id}`, val, val === "live");
       }
       continue;
     }
@@ -290,9 +319,11 @@ function sampleSync() {
         | undefined
     )?.value;
     if (!thread) continue;
-    markChange(
+    const status = thread.status ?? "none";
+    recordSampledSync(
       `thread:${entry.id}`,
-      `${thread.status ?? "none"}:${thread.data?.value?.messages?.length ?? 0}`,
+      `${status}:${thread.data?.value?.messages?.length ?? 0}`,
+      status === "live",
     );
   }
 }
@@ -329,6 +360,18 @@ Object.assign(globalThis, {
     },
     mark,
     markChange,
+    onEnvironmentConnected: (environmentId: string) => {
+      if (!isEnabledEnvironment(environmentId)) return;
+      recordDirectSyncCompletion(`connection:${environmentId}`, "connected");
+    },
+    onShellSynchronized: (environmentId: string) => {
+      if (!isEnabledEnvironment(environmentId)) return;
+      recordDirectSyncCompletion(`shell:${environmentId}`, "live");
+    },
+    onThreadSynchronized: (environmentId: string, threadId: string, messageCount: number) => {
+      if (!isEnabledEnvironment(environmentId)) return;
+      recordDirectSyncCompletion(`thread:${threadId}`, `live:${messageCount}`);
+    },
     registerRegistry: (registry: ObservedRegistry) => {
       observedRegistry = registry;
     },

@@ -54,6 +54,7 @@ export function createMobileAppStateWakeupTracker(options: {
         const wakeup = mobileApplicationActiveWakeup(backgroundedAtMs, options.now());
         backgroundedAtMs = null;
         if (wakeup !== null) {
+          markPerfProbe(`wakeup:${wakeup}`);
           options.onWakeup(wakeup);
         }
       }

@@ -56,8 +56,10 @@ describe("createMobileAppStateWakeupTracker", () => {
       "app:active",
       "app:background",
       "app:active",
+      "wakeup:application-active-probe",
       "app:background",
       "app:active",
+      "wakeup:application-active-long",
     ]);
   });
 });

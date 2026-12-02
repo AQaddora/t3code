@@ -14,7 +14,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as RpcSession from "../rpc/session.ts";
-import type { ConnectionCatalogEntry } from "./catalog.ts";
+import { BearerConnectionProfile, type ConnectionCatalogEntry } from "./catalog.ts";
 import * as ConnectionDriver from "./driver.ts";
 import {
   BearerConnectionTarget,
@@ -838,6 +838,234 @@ describe("ConnectionDriver", () => {
           const secondFiber = yield* driver.checkHost(prepared).pipe(Effect.forkChild);
           yield* TestClock.adjust("50 millis");
           expect(yield* Fiber.join(secondFiber)).toBe("answered");
+        }).pipe(Effect.provide(TestClock.layer())),
+    );
+
+    it.effect(
+      "aborts a hung first descriptor check at 500ms and succeeds immediately on Attempt #2 without waiting 2500ms",
+      () =>
+        Effect.gen(function* () {
+          let plainCalls = 0;
+          let abortedFirst = false;
+          const remembered: Array<readonly [string, boolean, boolean]> = [];
+          const plainHttpUrl = "http://100.117.251.64:3773/";
+          const client = HttpClient.make((request) => {
+            if (!request.url.startsWith(plainHttpUrl)) {
+              return Effect.never;
+            }
+            plainCalls += 1;
+            if (plainCalls === 1) {
+              return Effect.never.pipe(
+                Effect.onInterrupt(() =>
+                  Effect.sync(() => {
+                    abortedFirst = true;
+                  }),
+                ),
+              );
+            }
+            return Effect.sleep("50 millis").pipe(
+              Effect.as(
+                HttpClientResponse.fromWeb(
+                  request,
+                  Response.json({
+                    environmentId: environment.environmentId,
+                    label: "Android Plain HTTP Host",
+                    platform: { os: "linux", arch: "x64" },
+                    serverVersion: "0.0.0-test",
+                    capabilities: { repositoryIdentity: true },
+                  }),
+                ),
+              ),
+            );
+          });
+          const driver = yield* ConnectionDriver.make.pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                Layer.mock(ConnectionResolver.ConnectionResolver)({
+                  prepareConnect: (entry) =>
+                    Effect.succeed({
+                      prepared: {
+                        environmentId: entry.target.environmentId,
+                        label: entry.target.label,
+                        httpBaseUrl: plainHttpUrl,
+                        socketUrl: "ws://100.117.251.64:3773/ws",
+                        httpAuthorization: null,
+                        target: entry.target,
+                      },
+                      skipDescriptor: false,
+                    }),
+                }),
+                Layer.mock(RpcSession.RpcSessionFactory)({
+                  connect: (prepared) =>
+                    Effect.succeed({
+                      initialConfig: Effect.succeed({
+                        environment: {
+                          environmentId: prepared.environmentId,
+                          label: "Android Plain HTTP Host",
+                          orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+                        },
+                      }),
+                      ready: Effect.void,
+                      closed: Effect.never,
+                    } as unknown as RpcSession.RpcSession),
+                }),
+                Layer.mock(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization)({
+                  rememberCheckedDescriptor: (url, descriptor, keepsItsHost) =>
+                    Effect.sync(() => {
+                      remembered.push([url, Option.isSome(descriptor), keepsItsHost]);
+                    }),
+                }),
+                Layer.succeed(HttpClient.HttpClient, client),
+              ),
+            ),
+          );
+
+          const plainRoute = {
+            target: new BearerConnectionTarget({
+              ...environment,
+              connectionId: "android-plain-http",
+            }),
+            profile: Option.some(
+              new BearerConnectionProfile({
+                connectionId: "android-plain-http",
+                environmentId: environment.environmentId,
+                label: environment.label,
+                httpBaseUrl: plainHttpUrl,
+                wsBaseUrl: "ws://100.117.251.64:3773/",
+              }),
+            ),
+          };
+          const deadAlternate = {
+            target: new BearerConnectionTarget({
+              ...environment,
+              connectionId: "dead-lan",
+            }),
+            profile: Option.some(
+              new BearerConnectionProfile({
+                connectionId: "dead-lan",
+                environmentId: environment.environmentId,
+                label: environment.label,
+                httpBaseUrl: "http://192.168.1.99:3773/",
+                wsBaseUrl: "ws://192.168.1.99:3773/",
+              }),
+            ),
+          };
+          const fiber = yield* driver
+            .connect(
+              {
+                target: plainRoute.target,
+                profile: plainRoute.profile,
+                enabled: true,
+                alternateRoutes: [deadAlternate],
+              },
+              () => Effect.void,
+            )
+            .pipe(Effect.scoped, Effect.forkChild);
+
+          yield* TestClock.adjust("499 millis");
+          expect(abortedFirst).toBe(false);
+          expect(fiber.pollUnsafe()).toBeUndefined();
+
+          // At 500ms Attempt #1 aborts (evicting dead keep-alive); Attempt #2 answers at 550ms.
+          yield* TestClock.adjust("51 millis");
+          const lease = yield* Fiber.join(fiber);
+          expect(abortedFirst).toBe(true);
+          expect(plainCalls).toBe(2);
+          expect(lease.prepared.target).toBe(plainRoute.target);
+          // Plain non-loopback http: always reports keepsItsHost = false so it is never cached.
+          expect(remembered).toContainEqual([plainHttpUrl, true, false]);
+        }).pipe(Effect.provide(TestClock.layer())),
+    );
+
+    it.effect(
+      "aborts a hung single plain-http route prepareConnect at 500ms and retries fresh without bypassing descriptor verification",
+      () =>
+        Effect.gen(function* () {
+          let prepareCalls = 0;
+          let abortedFirst = false;
+          const plainHttpUrl = "http://100.117.251.64:3773/";
+          const plainTarget = new BearerConnectionTarget({
+            ...environment,
+            connectionId: "single-plain-http",
+          });
+          const plainProfile = new BearerConnectionProfile({
+            connectionId: "single-plain-http",
+            environmentId: environment.environmentId,
+            label: environment.label,
+            httpBaseUrl: plainHttpUrl,
+            wsBaseUrl: "ws://100.117.251.64:3773/",
+          });
+          const driver = yield* ConnectionDriver.make.pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                Layer.mock(ConnectionResolver.ConnectionResolver)({
+                  prepareConnect: (entry) =>
+                    Effect.suspend(() => {
+                      prepareCalls += 1;
+                      if (prepareCalls === 1) {
+                        return Effect.never.pipe(
+                          Effect.onInterrupt(() =>
+                            Effect.sync(() => {
+                              abortedFirst = true;
+                            }),
+                          ),
+                        );
+                      }
+                      return Effect.sleep("40 millis").pipe(
+                        Effect.as({
+                          prepared: {
+                            environmentId: entry.target.environmentId,
+                            label: "Fresh Single Plain HTTP",
+                            httpBaseUrl: plainHttpUrl,
+                            socketUrl: "ws://100.117.251.64:3773/ws",
+                            httpAuthorization: null,
+                            target: entry.target,
+                          },
+                          skipDescriptor: false,
+                        }),
+                      );
+                    }),
+                }),
+                Layer.mock(RpcSession.RpcSessionFactory)({
+                  connect: (prepared) =>
+                    Effect.succeed({
+                      initialConfig: Effect.succeed({
+                        environment: {
+                          environmentId: prepared.environmentId,
+                          label: prepared.label,
+                          orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+                        },
+                      }),
+                      ready: Effect.void,
+                      closed: Effect.never,
+                    } as unknown as RpcSession.RpcSession),
+                }),
+                Layer.mock(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization)({}),
+                FetchHttpClient.layer,
+              ),
+            ),
+          );
+
+          const fiber = yield* driver
+            .connect(
+              {
+                target: plainTarget,
+                profile: Option.some(plainProfile),
+                enabled: true,
+              },
+              () => Effect.void,
+            )
+            .pipe(Effect.scoped, Effect.forkChild);
+
+          yield* TestClock.adjust("499 millis");
+          expect(abortedFirst).toBe(false);
+          expect(prepareCalls).toBe(1);
+
+          yield* TestClock.adjust("41 millis");
+          const lease = yield* Fiber.join(fiber);
+          expect(abortedFirst).toBe(true);
+          expect(prepareCalls).toBe(2);
+          expect(lease.prepared.label).toBe("Fresh Single Plain HTTP");
         }).pipe(Effect.provide(TestClock.layer())),
     );
   });

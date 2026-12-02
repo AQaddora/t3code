@@ -75,6 +75,24 @@ import {
   type EnvironmentThreadStatus,
 } from "./threadState.ts";
 
+interface GlobalThreadPerfProbe {
+  readonly onThreadSynchronized?: (
+    environmentId: string,
+    threadId: string,
+    messageCount: number,
+  ) => void;
+}
+
+function notifyThreadSynchronized(
+  environmentId: string,
+  threadId: string,
+  messageCount: number,
+): void {
+  (
+    globalThis as { readonly __t3PerfProbe?: GlobalThreadPerfProbe }
+  ).__t3PerfProbe?.onThreadSynchronized?.(environmentId, threadId, messageCount);
+}
+
 const THREAD_SUBSCRIPTION_RETRY_DELAY = "250 millis";
 
 function statusWithoutLiveData(
@@ -716,12 +734,23 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   ) {
     if (item.kind === "synchronized") {
       yield* Ref.set(awaitingCompletion, false);
-      yield* SubscriptionRef.updateSome(state, (current) =>
+      const current = yield* SubscriptionRef.get(state);
+      if (
         Option.isSome(current.data) &&
         current.status !== "deleted" &&
-        current.status !== "live" &&
         Option.isNone(current.error)
-          ? Option.some({ ...current, status: "live" as const })
+      ) {
+        const messageCount = current.data.value.messages.length;
+        yield* Effect.sync(() => {
+          notifyThreadSynchronized(environmentId, threadId, messageCount);
+        });
+      }
+      yield* SubscriptionRef.updateSome(state, (latest) =>
+        Option.isSome(latest.data) &&
+        latest.status !== "deleted" &&
+        latest.status !== "live" &&
+        Option.isNone(latest.error)
+          ? Option.some({ ...latest, status: "live" as const })
           : Option.none(),
       );
       return;

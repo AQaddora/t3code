@@ -93,6 +93,16 @@ const SILENT_ROUTE_BACKOFF_MAX_MS = 1_800_000;
 // tried again for this long, so a flaky LAN cannot bounce the connection.
 const BETTER_ROUTE_COOLDOWN_MS = 300_000;
 
+interface GlobalConnectionPerfProbe {
+  readonly onEnvironmentConnected?: (environmentId: string, generation: number) => void;
+}
+
+function notifyEnvironmentConnected(environmentId: string, generation: number): void {
+  (
+    globalThis as { readonly __t3PerfProbe?: GlobalConnectionPerfProbe }
+  ).__t3PerfProbe?.onEnvironmentConnected?.(environmentId, generation);
+}
+
 interface SupervisorIntent {
   readonly desired: boolean;
   readonly network: NetworkStatus;
@@ -1556,6 +1566,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     if (releasePrevious !== undefined) {
       yield* releasePrevious;
     }
+    yield* Effect.sync(() => {
+      notifyEnvironmentConnected(target.environmentId, nextGeneration);
+    });
     yield* setState({
       desired: true,
       network: currentIntent.network,
