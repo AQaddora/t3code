@@ -1,11 +1,8 @@
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
-import {
-  type ServerConfig,
-  type ServerConfigStreamEvent,
-  WsSubscribeServerConfigRpc,
-  WS_METHODS,
-} from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { WsSubscribeServerConfigRpc, WS_METHODS } from "@t3tools/contracts/rpc";
+import type { ServerConfig, ServerConfigStreamEvent } from "@t3tools/contracts/server";
 import {
   joinSocketFrameParts,
   SOCKET_FRAME_PARTS_QUERY_PARAM,
@@ -18,6 +15,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -43,15 +41,82 @@ import {
   ConnectionBlockedError,
   ConnectionTransientError as ConnectionTransientErrorClass,
 } from "../connection/model.ts";
+import { orchestrationProtocolCompatibilityError } from "../connection/compatibility.ts";
 import {
   applyServerConfigProjection,
   type ServerConfigProjection,
   withoutEnvironmentThemes,
 } from "../state/serverConfigProjection.ts";
 import { environmentMismatchError } from "../connection/errors.ts";
+import * as Persistence from "../platform/persistence.ts";
 import { recordServerClock } from "../clock.ts";
 
 const SOCKET_OPEN_TIMEOUT = "15 seconds";
+
+/**
+ * @public
+ * Whether this platform's WebSocket can send headers on the upgrade. A browser's
+ * cannot, so it authenticates with a ticket in the socket URL instead.
+ */
+export class WebSocketUpgradeHeaders extends Context.Reference<boolean>(
+  "@t3tools/client-runtime/rpc/session/WebSocketUpgradeHeaders",
+  { defaultValue: () => false },
+) {}
+
+/** A platform socket that keeps the HTTP status of a refused upgrade, which a browser's hides. */
+export interface WebSocketWithUpgradeStatus extends Socket.WebSocketLike {
+  readonly upgradeStatus?: number | undefined;
+}
+
+/**
+ * @public
+ * Told when a header-authorized socket passed validation, so a platform can open the same
+ * socket before its app code loads at the next launch. `socketUrl` is the URL the socket used.
+ */
+export class HeaderSocketValidated extends Context.Reference<
+  (input: {
+    readonly prepared: PreparedConnection;
+    readonly socketUrl: string;
+  }) => Effect.Effect<void>
+>("@t3tools/client-runtime/rpc/session/HeaderSocketValidated", {
+  defaultValue: () => () => Effect.void,
+}) {}
+
+export interface CachedServerConfigEntry {
+  readonly config: ServerConfig;
+  readonly digest: string;
+}
+
+/**
+ * @public
+ * Optional persistence hook for `ServerConfig` + its server-issued `configDigest` across
+ * cold reopens. Warm reconnects already reuse an in-memory cache inside `RpcSessionFactory`.
+ */
+export class ServerConfigDigestCache extends Context.Reference<{
+  readonly getSync?: (environmentId: EnvironmentId) => CachedServerConfigEntry | undefined;
+  readonly get?: (
+    environmentId: EnvironmentId,
+  ) => Effect.Effect<Option.Option<CachedServerConfigEntry>>;
+  readonly set?: (
+    environmentId: EnvironmentId,
+    entry: CachedServerConfigEntry,
+  ) => Effect.Effect<void>;
+  readonly delete?: (environmentId: EnvironmentId) => Effect.Effect<void>;
+}>("@t3tools/client-runtime/rpc/session/ServerConfigDigestCache", {
+  defaultValue: () => ({}),
+}) {}
+
+/** @public The URL a session's socket dials for a prepared connection. */
+export const sessionSocketUrl = (preparedSocketUrl: string) => {
+  const url = new URL(preparedSocketUrl);
+  url.searchParams.set(SOCKET_FRAME_PARTS_QUERY_PARAM, "1");
+  return url.toString();
+};
+
+const upgradeStatusOf = (socket: Socket.WebSocketLike | undefined) =>
+  socket !== undefined && "upgradeStatus" in socket && typeof socket.upgradeStatus === "number"
+    ? socket.upgradeStatus
+    : undefined;
 
 export interface RpcSession {
   readonly client: WsRpcProtocolClient;
@@ -195,6 +260,10 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
   options: RpcSessionOptions = {},
 ) {
   const webSocketConstructor = yield* Socket.WebSocketConstructor;
+  const externalDigestCache = yield* ServerConfigDigestCache;
+  const cacheStore = yield* Effect.serviceOption(Persistence.EnvironmentCacheStore);
+  // In-memory digest cache for zero-I/O warm reconnects across sessions of the same environment.
+  const memoryDigestCache = new Map<EnvironmentId, CachedServerConfigEntry>();
   const serverConfigInput: ServerConfigSubscriptionInput = {
     ...(options.omitKeybindings === true ? { omitKeybindings: true } : {}),
     ...(options.environmentThemes === true ? { environmentThemes: true } : {}),
@@ -220,6 +289,16 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     const connected = yield* Deferred.make<void>();
     const disconnected = yield* Deferred.make<never, ConnectionTransientError>();
     let pingTimedOut = false;
+    let socket: Socket.WebSocketLike | undefined;
+    // Only a header-authorized upgrade reports its status: the driver retries a refused one
+    // with a ticket. A refused ticket stays a plain transport failure, as on the web.
+    const refusedUpgrade = () => {
+      const httpStatus =
+        connection.socketHeaders === undefined || Deferred.isDoneUnsafe(connected)
+          ? undefined
+          : upgradeStatusOf(socket);
+      return httpStatus === undefined ? {} : { httpStatus };
+    };
     const socketFailure = () =>
       new ConnectionTransientErrorClass({
         reason: "transport",
@@ -243,6 +322,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
               )
             : translatableDetail(msg("{host} disconnected.", { host: connection.label }))),
         ...socketFailureLocation(via),
+        ...refusedUpgrade(),
       });
     const mapRpcError = (error: Parameters<typeof mapSessionRpcError>[0]) =>
       mapSessionRpcError(error, via, socketFailure);
@@ -257,23 +337,22 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     let inboundFrames = 0;
     let awaitingReply = false;
     const countingWebSocketConstructor: typeof webSocketConstructor = (url, options) => {
-      const socket = webSocketConstructor(url, options);
-      socket.addEventListener("message", () => {
+      const opened = webSocketConstructor(url, options);
+      socket = opened;
+      opened.addEventListener("message", () => {
         inboundFrames += 1;
         awaitingReply = false;
       });
-      return socket;
+      return opened;
     };
-    const socketUrl = new URL(connection.socketUrl);
-    socketUrl.searchParams.set(SOCKET_FRAME_PARTS_QUERY_PARAM, "1");
     const layerSocket = Layer.effect(
       Socket.Socket,
       Effect.map(Effect.service(Socket.Socket), joinSocketFrameParts),
     ).pipe(
       Layer.provide(
-        Socket.layerWebSocket(socketUrl.toString(), {
+        Socket.layerWebSocket(sessionSocketUrl(connection.socketUrl), {
           openTimeout: SOCKET_OPEN_TIMEOUT,
-          ...(connection.socketHeaders ? { headers: connection.socketHeaders } : {}),
+          ...(connection.socketHeaders === undefined ? {} : { headers: connection.socketHeaders }),
         }),
       ),
       Layer.provide(Layer.succeed(Socket.WebSocketConstructor, countingWebSocketConstructor)),
@@ -341,65 +420,222 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     // An interrupt while the session is not closing came from the server; it ends the subscription.
     let closingSession = false;
     const configRequestedAtMs = yield* Clock.currentTimeMillis;
-    const serverConfigSource = protocolClient[WS_METHODS.subscribeServerConfig](
-      onDemandSnapshots(serverConfigInput),
-    ).pipe(
-      Stream.runForEach((event) =>
-        Effect.gen(function* () {
-          const isInitialConfig =
-            event.type === "snapshot" && !Deferred.isDoneUnsafe(initialConfigDeferred);
-          if (isInitialConfig) options.onInitialConfig?.();
-          const buffered = yield* Ref.modify(serverConfigState, (current) => {
-            const projection = applyServerConfigProjection(
-              Option.map(current, (state) => state.projection),
-              event,
-            );
-            if (Option.isNone(projection)) {
-              return [Option.none<BufferedServerConfigEvent>(), current] as const;
-            }
-            const next = {
-              projection: projection.value,
-              revision: Option.match(current, {
-                onNone: () => 1,
-                onSome: (state) => state.revision + 1,
-              }),
-              themesEvent:
-                event.type === "environmentThemesUpdated"
-                  ? event
-                  : Option.getOrUndefined(current)?.themesEvent,
-              sourcesEvent:
-                event.type === "usageLimitSourcesUpdated"
-                  ? event
-                  : Option.getOrUndefined(current)?.sourcesEvent,
-              pressureEvent:
-                event.type === "hostPressureUpdated"
-                  ? event
-                  : Option.getOrUndefined(current)?.pressureEvent,
-            } satisfies ServerConfigReplayState;
-            return [
-              Option.some({ event, replay: next, revision: next.revision }),
-              Option.some(next),
-            ] as const;
+
+    // Resolve cached ServerConfig + digest synchronously when available (RAM or sync platform hook),
+    // or seed knownConfigDigest from boot sync cursor while loading the cached config in parallel.
+    const memoryEntry = memoryDigestCache.get(connection.environmentId);
+    const syncExternalEntry =
+      memoryEntry === undefined
+        ? externalDigestCache.getSync?.(connection.environmentId)
+        : undefined;
+    if (syncExternalEntry !== undefined) {
+      memoryDigestCache.set(connection.environmentId, syncExternalEntry);
+    }
+    const immediateEntry = memoryEntry ?? syncExternalEntry;
+    const bootDigest =
+      immediateEntry === undefined && Option.isSome(cacheStore)
+        ? cacheStore.value.readBootSyncCursorSync?.(connection.environmentId)?.knownConfigDigest
+        : undefined;
+    const asyncCachedEntry =
+      immediateEntry === undefined &&
+      (externalDigestCache.get !== undefined ||
+        (bootDigest !== undefined && Option.isSome(cacheStore)))
+        ? yield* (
+            externalDigestCache.get !== undefined
+              ? externalDigestCache.get(connection.environmentId)
+              : Option.isSome(cacheStore) && bootDigest !== undefined
+                ? cacheStore.value.loadServerConfig(connection.environmentId).pipe(
+                    Effect.map(
+                      Option.map((config): CachedServerConfigEntry => ({
+                        config,
+                        digest: bootDigest,
+                      })),
+                    ),
+                    Effect.orElseSucceed(() => Option.none<CachedServerConfigEntry>()),
+                  )
+                : Effect.succeedNone
+          ).pipe(Effect.forkScoped({ startImmediately: true }))
+        : undefined;
+    // When async get() finished synchronously (e.g. in-memory test store), use it right away.
+    const polledAsyncEntry =
+      asyncCachedEntry === undefined
+        ? undefined
+        : (() => {
+            const exit = asyncCachedEntry.pollUnsafe();
+            return exit !== undefined && Exit.isSuccess(exit)
+              ? Option.getOrUndefined(exit.value)
+              : undefined;
+          })();
+    if (polledAsyncEntry !== undefined) {
+      memoryDigestCache.set(connection.environmentId, polledAsyncEntry);
+    }
+    const readyEntry = immediateEntry ?? polledAsyncEntry;
+    const initialKnownConfigDigest = readyEntry?.digest ?? bootDigest;
+
+    const persistCachedDigest = Effect.fnUntraced(function* (
+      config: ServerConfig,
+      digest: string | undefined,
+    ) {
+      if (config.environment.environmentId !== connection.environmentId) return;
+      if (digest === undefined) {
+        memoryDigestCache.delete(connection.environmentId);
+        if (externalDigestCache.delete !== undefined) {
+          yield* externalDigestCache.delete(connection.environmentId).pipe(Effect.ignore);
+        }
+        return;
+      }
+      const entry: CachedServerConfigEntry = {
+        config: withoutEnvironmentThemes(config),
+        digest,
+      };
+      memoryDigestCache.set(connection.environmentId, entry);
+      if (externalDigestCache.set !== undefined) {
+        yield* externalDigestCache.set(connection.environmentId, entry).pipe(Effect.ignore);
+      }
+    });
+
+    const resolveCachedConfigForDigest = Effect.fnUntraced(function* (digest: string) {
+      const fromMemory = memoryDigestCache.get(connection.environmentId);
+      if (
+        fromMemory !== undefined &&
+        fromMemory.digest === digest &&
+        fromMemory.config.environment.environmentId === connection.environmentId
+      ) {
+        return fromMemory.config;
+      }
+      if (asyncCachedEntry === undefined) return undefined;
+      const loaded = yield* Fiber.join(asyncCachedEntry).pipe(
+        Effect.orElseSucceed(() => Option.none<CachedServerConfigEntry>()),
+      );
+      if (
+        Option.isSome(loaded) &&
+        loaded.value.digest === digest &&
+        loaded.value.config.environment.environmentId === connection.environmentId
+      ) {
+        memoryDigestCache.set(connection.environmentId, loaded.value);
+        return loaded.value.config;
+      }
+      return undefined;
+    });
+
+    const consumeConfigEvent = Effect.fnUntraced(function* (
+      rawEvent: ServerConfigStreamEvent,
+    ): Effect.fn.Return<boolean> {
+      let event: ServerConfigStreamEvent = rawEvent;
+      if (rawEvent.type === "snapshot-unchanged") {
+        const cachedConfig = yield* resolveCachedConfigForDigest(rawEvent.configDigest);
+        if (cachedConfig === undefined) {
+          // Cached config was evicted or mismatched after boot cursor; caller falls back to full snapshot.
+          memoryDigestCache.delete(connection.environmentId);
+          return false;
+        }
+        const hydratedConfig: ServerConfig = {
+          ...cachedConfig,
+          environment: rawEvent.environment,
+          ...(rawEvent.serverTime === undefined ? {} : { serverTime: rawEvent.serverTime }),
+        };
+        event = {
+          version: 1,
+          type: "snapshot",
+          config: hydratedConfig,
+          configDigest: rawEvent.configDigest,
+        };
+      }
+      const isInitialConfig =
+        event.type === "snapshot" && !Deferred.isDoneUnsafe(initialConfigDeferred);
+      if (isInitialConfig) options.onInitialConfig?.();
+      const buffered = yield* Ref.modify(serverConfigState, (current) => {
+        const projection = applyServerConfigProjection(
+          Option.map(current, (state) => state.projection),
+          event,
+        );
+        if (Option.isNone(projection)) {
+          return [Option.none<BufferedServerConfigEvent>(), current] as const;
+        }
+        const next = {
+          projection: projection.value,
+          revision: Option.match(current, {
+            onNone: () => 1,
+            onSome: (state) => state.revision + 1,
+          }),
+          themesEvent:
+            event.type === "environmentThemesUpdated"
+              ? event
+              : Option.getOrUndefined(current)?.themesEvent,
+          sourcesEvent:
+            event.type === "usageLimitSourcesUpdated"
+              ? event
+              : Option.getOrUndefined(current)?.sourcesEvent,
+          pressureEvent:
+            event.type === "hostPressureUpdated"
+              ? event
+              : Option.getOrUndefined(current)?.pressureEvent,
+        } satisfies ServerConfigReplayState;
+        return [
+          Option.some({ event, replay: next, revision: next.revision }),
+          Option.some(next),
+        ] as const;
+      });
+      if (Option.isSome(buffered)) {
+        switch (event.type) {
+          case "snapshot":
+          case "keybindingsUpdated":
+          case "providerStatuses":
+          case "providerStatusDeltas":
+          case "settingsUpdated":
+            yield* persistCachedDigest(buffered.value.replay.projection.config, event.configDigest);
+            break;
+          default:
+            break;
+        }
+      }
+      // Config subscribers wait for readiness and replay the first snapshot from the ref.
+      if (!isInitialConfig && Option.isSome(buffered)) {
+        yield* PubSub.publish(serverConfigUpdates, buffered.value);
+      }
+      if (event.type === "snapshot") {
+        // Later snapshots may repeat the first one's serverTime. Record
+        // before readiness so the first timers already use its clock.
+        if (isInitialConfig) {
+          const { serverTime } = event.config;
+          recordServerClock(connection.environmentId, {
+            serverTimeMs: serverTime === undefined ? undefined : Date.parse(serverTime),
+            requestedAtMs: configRequestedAtMs,
+            receivedAtMs: yield* Clock.currentTimeMillis,
           });
-          // Config subscribers wait for readiness and replay the first snapshot from the ref.
-          if (!isInitialConfig && Option.isSome(buffered)) {
-            yield* PubSub.publish(serverConfigUpdates, buffered.value);
-          }
-          if (event.type === "snapshot") {
-            // Later snapshots may repeat the first one's serverTime. Record
-            // before readiness so the first timers already use its clock.
-            if (isInitialConfig) {
-              const { serverTime } = event.config;
-              recordServerClock(connection.environmentId, {
-                serverTimeMs: serverTime === undefined ? undefined : Date.parse(serverTime),
-                requestedAtMs: configRequestedAtMs,
-                receivedAtMs: yield* Clock.currentTimeMillis,
-              });
-            }
-            yield* Deferred.succeed(initialConfigDeferred, event.config);
-          }
+        }
+        yield* Deferred.succeed(initialConfigDeferred, event.config);
+      }
+      return true;
+    });
+
+    const runConfigStream = Effect.fnUntraced(function* (knownConfigDigest: string | undefined) {
+      let needsFullFallback = false;
+      yield* protocolClient[WS_METHODS.subscribeServerConfig](
+        onDemandSnapshots({
+          ...serverConfigInput,
+          ...(knownConfigDigest === undefined ? {} : { knownConfigDigest }),
         }),
-      ),
+      ).pipe(
+        Stream.takeUntilEffect((event) =>
+          consumeConfigEvent(event).pipe(
+            Effect.map((handled) => {
+              if (!handled) needsFullFallback = true;
+              return !handled;
+            }),
+          ),
+        ),
+        Stream.runDrain,
+      );
+      return needsFullFallback;
+    });
+
+    const serverConfigSource = Effect.gen(function* () {
+      const needsFallback = yield* runConfigStream(initialKnownConfigDigest);
+      if (needsFallback) {
+        yield* runConfigStream(undefined);
+      }
+    }).pipe(
       // An unreadable first snapshot means the versions are incompatible. A later
       // unreadable update ends the session, and the reconnect's snapshot decides.
       Effect.catchDefect((defect) =>
@@ -476,6 +712,18 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
             actual: config.environment.environmentId,
           }),
       ),
+      Effect.flatMap((config) => {
+        // When opensBeforeDescriptor skipped GET /.well-known/t3/environment, the socket's
+        // first ServerConfig carries the environment descriptor to check compatibility.
+        const compatibilityError =
+          connection.descriptor === undefined &&
+          config.environment.orchestrationProtocolVersion !== undefined
+            ? orchestrationProtocolCompatibilityError(config.environment)
+            : null;
+        return compatibilityError !== null
+          ? Effect.fail(compatibilityError)
+          : Effect.succeed(config);
+      }),
       Effect.withSpan("environment.initialSync"),
     );
     const serverConfigEvents = Stream.unwrap(

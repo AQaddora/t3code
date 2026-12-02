@@ -10015,12 +10015,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const listActiveSubagentThreadIds = Effect.fn("ProjectionStore.listActiveSubagentThreadIds")(
       function* () {
+        // Matches Migration 98's active_shell_idx expression so SQLite scans the index instead of parsing every row's JSON.
         const rows = yield* sql<{ readonly thread_id: string }>`
         SELECT thread_id
         FROM orchestration_v2_projection_threads
         WHERE deleted_at IS NULL
           AND archived_at IS NULL
-          AND json_extract(payload_json, '$.lineage.relationshipToParent') = 'subagent'
+          AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.relationshipToParent') END) = 'subagent'
       `;
         return rows.map((row) => ThreadId.make(row.thread_id));
       },

@@ -3332,3 +3332,218 @@ it.effect("a session that can only read sees a workflow run but cannot steer it"
     assert.deepEqual(calls, []);
   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
 );
+
+it.effect(
+  "subscribeServerConfig emits configDigest and snapshot-unchanged when digest matches",
+  () =>
+    Effect.gen(function* () {
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
+      const configRpcServices = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.mock(ExternalLauncher.ExternalLauncher)({
+          resolveAvailableEditors: () => Effect.succeed([]),
+          resolveFileManagerRevealKind: () => Effect.undefined,
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([]),
+          streamChanges: Stream.never,
+          refresh: () => Effect.succeed([]),
+          refreshWorkspaceSnapshot: () => Effect.succeed([]),
+        }),
+        Layer.mock(ProjectService.ProjectService)({
+          workspaceScanDirectory: (cwd) => Effect.succeed(cwd),
+        }),
+        Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+          listInstances: Effect.succeed([]),
+          getInstance: () => Effect.succeed(undefined as never),
+        }),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({
+          current: Effect.succeed([]),
+          streamChanges: Stream.never,
+          refresh: Effect.void,
+        }),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+          resolveTargets: () => Effect.succeed([]),
+        }),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({
+          resolve: () => Effect.succeed([]),
+          resolveAvailable: () => Effect.succeed([]),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          scratchRoot: Effect.succeedNone,
+          namedProjectsRoot: process.cwd(),
+        }),
+        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("digest-test"),
+            label: "Digest test",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false },
+          }),
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          getDescriptor: () =>
+            Effect.succeed({
+              policy: "loopback-browser",
+              bootstrapMethods: [],
+              sessionMethods: ["browser-session-cookie"],
+              sessionCookieName: "digest-test-session",
+            }),
+        }),
+      );
+      const server = yield* RpcServer.makeNoSerialization(
+        RpcGroup.make(WsSubscribeServerConfigRpc),
+        {
+          ...WS_RPC_SERVER_OPTIONS,
+          onFromServer: (response) =>
+            response._tag === "Chunk"
+              ? Effect.forEach(
+                  response.values,
+                  (value) => Queue.offer(responses, value as ServerConfigStreamEvent),
+                  { discard: true },
+                )
+              : Effect.void,
+        },
+      ).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("digest-test"),
+              subject: "digest-test",
+              method: "browser-session-cookie",
+              scopes: [],
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(Layer.provide(configRpcServices)),
+        ),
+      );
+
+      const firstId = RpcMessage.RequestId("config-1");
+      yield* server.write(0, {
+        _tag: "Request",
+        id: firstId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: {},
+        headers: Headers.empty,
+      });
+      const first = yield* Queue.take(responses);
+      assert.equal(first.type, "snapshot");
+      if (first.type !== "snapshot") return yield* Effect.die("Expected initial snapshot");
+      assert.isString(first.configDigest);
+      assert.equal(first.configDigest?.length, 64);
+
+      // Re-subscribing with the matching digest returns compact snapshot-unchanged.
+      const secondId = RpcMessage.RequestId("config-2");
+      yield* server.write(0, {
+        _tag: "Request",
+        id: secondId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: { knownConfigDigest: first.configDigest },
+        headers: Headers.empty,
+      });
+      const second = yield* Queue.take(responses);
+      assert.equal(second.type, "snapshot-unchanged");
+      if (second.type !== "snapshot-unchanged") {
+        return yield* Effect.die("Expected snapshot-unchanged");
+      }
+      assert.equal(second.configDigest, first.configDigest);
+      assert.equal(second.environment.environmentId, EnvironmentId.make("digest-test"));
+      assert.isString(second.serverTime);
+
+      // Live settings update advances the digest and invalidates the previous knownConfigDigest.
+      yield* server.write(0, { _tag: "Ack", requestId: secondId });
+      yield* settings.updateSettings({ defaultAutoPull: true });
+      const updated = yield* Queue.take(responses);
+      assert.equal(updated.type, "settingsUpdated");
+      if (updated.type !== "settingsUpdated") return yield* Effect.die("Expected settingsUpdated");
+      assert.isString(updated.configDigest);
+      assert.notEqual(updated.configDigest, first.configDigest);
+
+      const thirdId = RpcMessage.RequestId("config-3");
+      yield* server.write(0, {
+        _tag: "Request",
+        id: thirdId,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload: { knownConfigDigest: first.configDigest },
+        headers: Headers.empty,
+      });
+      const third = yield* Queue.take(responses);
+      assert.equal(third.type, "snapshot");
+      if (third.type !== "snapshot")
+        return yield* Effect.die("Expected full snapshot after change");
+      assert.equal(third.configDigest, updated.configDigest);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.effect("caught-up shell resume skips listActiveSubagentThreadIds before synchronized", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const now = "2026-10-13T00:00:00.000Z";
+    const [inserted] = yield* sql<{ sequence: number }>`
+      INSERT INTO orchestration_events (
+        event_id, aggregate_kind, stream_id, stream_version, event_type,
+        occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+      ) VALUES (
+        'caught-up:0', 'thread', 'thread:caught-up', 0, 'provider-session.detached',
+        ${now}, 'server', '{}', '{}', 2
+      ) RETURNING sequence
+    `;
+    const head = inserted!.sequence;
+    let subagentScans = 0;
+    const items = yield* subscribeOrchestrationV2Shell({
+      afterSequence: head,
+      omitIdleSubagents: true,
+      requestCompletionMarker: true,
+    }).pipe(
+      Effect.flatMap((stream) =>
+        stream.pipe(
+          Stream.takeUntil((item) => item.kind === "synchronized"),
+          Stream.runCollect,
+        ),
+      ),
+      Effect.provideService(ThreadManagement.ThreadManagementService, {
+        listActiveSubagentThreadIds: () =>
+          Effect.sync(() => {
+            subagentScans += 1;
+            return [];
+          }),
+      } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+      Effect.provideService(ProjectStore.ProjectStoreV2, {
+        listShells: () => Effect.succeed([]),
+      } as unknown as ProjectStore.ProjectStoreV2["Service"]),
+      Effect.provideService(
+        ProjectService.ProjectService,
+        {} as ProjectService.ProjectService["Service"],
+      ),
+      Effect.provideServiceEffect(
+        ProjectEnrichment.ProjectEnrichmentService,
+        PubSub.unbounded().pipe(
+          Effect.map(
+            (changes) =>
+              ({
+                subscribeChanges: PubSub.subscribe(changes),
+              }) as unknown as ProjectEnrichment.ProjectEnrichmentService["Service"],
+          ),
+        ),
+      ),
+    );
+
+    assert.deepEqual(Array.from(items), [{ kind: "synchronized" }]);
+    assert.equal(subagentScans, 0);
+  }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);

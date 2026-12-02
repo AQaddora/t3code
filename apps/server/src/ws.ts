@@ -158,6 +158,7 @@ import {
   shellStreamItemsFromInitialSnapshot,
   loadSubscriberShellSnapshot,
   canResumeShellFrom,
+  projectIdentitiesDigest,
   resumeIdentityRoots,
   shellStreamItemsFromResumeSnapshot,
   shouldPublishShellApplicationEvent,
@@ -356,6 +357,47 @@ const resolveEditorConfig = Effect.fn("ws.resolveEditorConfig")(function* <E, R>
   };
 });
 
+const SERVER_CONFIG_DIGEST_CACHE_SIZE = 8;
+const serverConfigDigestCache: Array<{
+  readonly stable: Record<string, unknown>;
+  readonly keys: ReadonlyArray<string>;
+  readonly digest: string;
+}> = [];
+
+function serializeServerConfigValue(_key: string, value: unknown): unknown {
+  if (Duration.isDuration(value)) return Duration.toMillis(value);
+  if (typeof value === "bigint") return value.toString();
+  return value;
+}
+
+/**
+ * Stable SHA-256 hex digest of a `ServerConfig` snapshot (excluding per-connect `serverTime`).
+ * Memoized by top-level field references so unchanged reconnects skip serialization and hashing.
+ */
+function serverConfigDigest(config: ClientServerConfig): string {
+  const { serverTime: _serverTime, ...stable } = config;
+  const record = stable as Record<string, unknown>;
+  const keys = Object.keys(record);
+  for (const entry of serverConfigDigestCache) {
+    if (
+      entry.keys.length === keys.length &&
+      keys.every(
+        (key, index) => entry.keys[index] === key && Object.is(entry.stable[key], record[key]),
+      )
+    ) {
+      return entry.digest;
+    }
+  }
+  const digest = NodeCrypto.createHash("sha256")
+    .update(JSON.stringify(record, serializeServerConfigValue))
+    .digest("hex");
+  serverConfigDigestCache.unshift({ stable: record, keys, digest });
+  if (serverConfigDigestCache.length > SERVER_CONFIG_DIGEST_CACHE_SIZE) {
+    serverConfigDigestCache.pop();
+  }
+  return digest;
+}
+
 export const withLateConfigDiscovery = <E, R>(
   config: ClientServerConfig,
   liveUpdates: Stream.Stream<ServerConfigStreamEvent, E, R>,
@@ -410,25 +452,61 @@ export const withLateConfigDiscovery = <E, R>(
               ...rest
             } = current;
             const next = { ...rest, ...event.editorConfig };
-            return [next, [{ version: 1, type: "snapshot", config: next }]];
+            return [
+              next,
+              [
+                {
+                  version: 1,
+                  type: "snapshot",
+                  config: next,
+                  configDigest: serverConfigDigest(next),
+                },
+              ],
+            ];
           }
           case "remoteOpenTargetsResolved": {
             const next = { ...current, remoteOpenTargets: event.targets };
-            return [next, [{ version: 1, type: "snapshot", config: next }]];
+            return [
+              next,
+              [
+                {
+                  version: 1,
+                  type: "snapshot",
+                  config: next,
+                  configDigest: serverConfigDigest(next),
+                },
+              ],
+            ];
           }
           case "directEndpointsResolved": {
             if (JSON.stringify(current.directEndpoints ?? []) === JSON.stringify(event.endpoints)) {
               return [current, []];
             }
             const next = { ...current, directEndpoints: event.endpoints };
-            return [next, [{ version: 1, type: "snapshot", config: next }]];
+            return [
+              next,
+              [
+                {
+                  version: 1,
+                  type: "snapshot",
+                  config: next,
+                  configDigest: serverConfigDigest(next),
+                },
+              ],
+            ];
           }
-          case "keybindingsUpdated":
-            return [{ ...current, ...event.payload }, [event]];
-          case "providerStatuses":
-            return [{ ...current, providers: event.payload.providers }, [event]];
-          case "settingsUpdated":
-            return [{ ...current, settings: event.payload.settings }, [event]];
+          case "keybindingsUpdated": {
+            const next = { ...current, ...event.payload };
+            return [next, [{ ...event, configDigest: serverConfigDigest(next) }]];
+          }
+          case "providerStatuses": {
+            const next = { ...current, providers: event.payload.providers };
+            return [next, [{ ...event, configDigest: serverConfigDigest(next) }]];
+          }
+          case "settingsUpdated": {
+            const next = { ...current, settings: event.payload.settings };
+            return [next, [{ ...event, configDigest: serverConfigDigest(next) }]];
+          }
           // Themes and usage-limit sources survive snapshots because snapshots never include them.
           default:
             return [current, [event]];
@@ -517,14 +595,24 @@ function machineCatalogDigest({
   return digest;
 }
 
+// Memoized by input array reference + catalog options so unchanged providers keep the same reference.
+const strippedProvidersCache = new WeakMap<
+  ReadonlyArray<ServerProvider>,
+  Map<string, ReadonlyArray<ServerProvider>>
+>();
+
 // Names, or the digest that stands for them, still change the config when the machine catalog
 // does, so the client refetches its cwd snapshot.
 function withoutWorkspaceSnapshots(
   providers: ReadonlyArray<ServerProvider>,
   catalogsPerCwd: ReadonlySet<string> = new Set(),
   catalogDigests = false,
-): ServerProvider[] {
-  return providers.map(({ workspaceSnapshots: _workspaceSnapshots, ...provider }) => {
+): ReadonlyArray<ServerProvider> {
+  const key = `${catalogDigests ? 1 : 0}:${Array.from(catalogsPerCwd).toSorted().join(",")}`;
+  let byKey = strippedProvidersCache.get(providers);
+  const cached = byKey?.get(key);
+  if (cached !== undefined) return cached;
+  const result = providers.map(({ workspaceSnapshots: _workspaceSnapshots, ...provider }) => {
     if (!catalogsPerCwd.has(provider.instanceId)) return provider;
     return catalogDigests
       ? {
@@ -535,6 +623,12 @@ function withoutWorkspaceSnapshots(
         }
       : { ...provider, ...machineCatalogNames(provider) };
   });
+  if (byKey === undefined) {
+    byKey = new Map();
+    strippedProvidersCache.set(providers, byKey);
+  }
+  byKey.set(key, result);
+  return result;
 }
 
 // Deltas are taken from the list this client last received, which a late snapshot replaces.
@@ -555,6 +649,7 @@ const withProviderStatusDeltas = (sent: ReadonlyArray<ServerProvider>) =>
             version: 1,
             type: "providerStatusDeltas",
             payload: { providers: serverProviderDeltas(previous, providers) },
+            ...(event.configDigest === undefined ? {} : { configDigest: event.configDigest }),
           },
         ],
       ];
@@ -1203,8 +1298,14 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     const projectService = yield* ProjectService.ProjectService;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
     let subagentThreadIds = new Set<string>();
+    let subagentThreadIdsLoaded = false;
     const filterSubagentTranscript = (stored: ApplicationStoredEvent) =>
       shouldPublishShellApplicationEvent(stored, subagentThreadIds);
+    const ensureSubagentThreadIdsLoaded = Effect.gen(function* () {
+      if (subagentThreadIdsLoaded) return;
+      subagentThreadIds = new Set(yield* threadManagement.listActiveSubagentThreadIds());
+      subagentThreadIdsLoaded = true;
+    });
 
     const enrichmentChanges = yield* projectEnrichment.subscribeChanges;
     const loadProjectMetadataSnapshot = Effect.fn("ws.orchestrationV2.loadProjectMetadataSnapshot")(
@@ -1239,6 +1340,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         },
       });
       subagentThreadIds = forSubscriber.subagentThreadIds;
+      subagentThreadIdsLoaded = true;
       const enriched = yield* enrichProjectShells(forSubscriber.snapshot.projects);
       return {
         snapshot: {
@@ -1322,13 +1424,19 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       );
 
     const liveFrom = (afterSequence: number) =>
-      bufferShellLiveStream(
-        toShellStream(
-          applicationEvents.streamProjectedApplicationEvents({
-            afterSequence,
-            project: toShellApplicationEvent,
-            filter: filterSubagentTranscript,
-          }),
+      Stream.unwrap(
+        ensureSubagentThreadIdsLoaded.pipe(
+          Effect.as(
+            bufferShellLiveStream(
+              toShellStream(
+                applicationEvents.streamProjectedApplicationEvents({
+                  afterSequence,
+                  project: toShellApplicationEvent,
+                  filter: filterSubagentTranscript,
+                }),
+              ),
+            ),
+          ),
         ),
       );
 
@@ -1376,6 +1484,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         shellStreamItemsFromInitialSnapshot({
           snapshot: loaded.snapshot,
           resolvedRepositoryIdentityRoots: loaded.resolvedRepositoryIdentityRoots,
+          projectIdentities: projectIdentitiesDigest(loaded.snapshot.projects),
         }),
       );
     const initialEnrichmentItems = (loaded: {
@@ -1386,6 +1495,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         shellStreamItemsFromResumeSnapshot({
           snapshot: loaded.snapshot,
           resolvedRepositoryIdentityRoots: loaded.resolvedRepositoryIdentityRoots,
+          projectIdentities: projectIdentitiesDigest(loaded.snapshot.projects),
         }),
       );
     // Drain initial frames before merging enrichment with live events so marked refreshes cannot precede the initial frame.
@@ -1424,9 +1534,9 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       const projectMetadata = yield* Effect.forkChild(loadProjectMetadataSnapshot(highWater), {
         startImmediately: true,
       });
-      subagentThreadIds = new Set(yield* threadManagement.listActiveSubagentThreadIds());
       let tail = completionThenLive(highWater);
       if (input.afterSequence < highWater) {
+        yield* ensureSubagentThreadIdsLoaded;
         // Read before replying: the range is budgeted above, and a prune pass during the read
         // publishes its boundary first, so the recheck below catches deleted rows.
         const replayed = yield* applicationEvents
@@ -3858,10 +3968,26 @@ export const layerWsRpc = (
                 },
                 { resolve: () => Fiber.join(directResult) },
               );
+              const initialDigest = serverConfigDigest(initialConfig);
+              const initialEvent: ServerConfigStreamEvent =
+                input.knownConfigDigest !== undefined && input.knownConfigDigest === initialDigest
+                  ? {
+                      version: 1 as const,
+                      type: "snapshot-unchanged" as const,
+                      configDigest: initialDigest,
+                      ...(initialConfig.serverTime === undefined
+                        ? {}
+                        : { serverTime: initialConfig.serverTime }),
+                      environment: initialConfig.environment,
+                    }
+                  : {
+                      version: 1 as const,
+                      type: "snapshot" as const,
+                      config: initialConfig,
+                      configDigest: initialDigest,
+                    };
               return Stream.concat(
-                rpcInitialItems([
-                  { version: 1 as const, type: "snapshot" as const, config: initialConfig },
-                ]),
+                rpcInitialItems([initialEvent]),
                 input.providerStatusDeltas === true
                   ? updates.pipe(withProviderStatusDeltas(initialConfig.providers))
                   : updates,
