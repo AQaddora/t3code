@@ -2579,6 +2579,7 @@ it.effect.each(["thread", "shell"] as const)(
           projection_name, schema_version, last_sequence, updated_at
         ) VALUES (${OrchestrationEventStore.EVENT_LOG_PRUNED_THROUGH}, 2, ${second!.sequence}, ${now})
       `;
+      yield* (yield* OrchestrationEventStore.OrchestrationEventStore).invalidatePrunedThrough;
       yield* sql`DELETE FROM orchestration_events WHERE sequence = ${second!.sequence}`;
       yield* Deferred.succeed(releaseRead, undefined);
       const exit = yield* Fiber.join(fiber);
@@ -3546,4 +3547,172 @@ it.effect("caught-up shell resume skips listActiveSubagentThreadIds before synch
     assert.deepEqual(Array.from(items), [{ kind: "synchronized" }]);
     assert.equal(subagentScans, 0);
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
+it.effect(
+  "caught-up thread resume short-circuits stats and replay and emits synchronized in Chunk #1",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const events = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const now = "2026-10-13T00:00:00.000Z";
+      const threadId = ThreadId.make("thread:caught-up-fast-path");
+      const [inserted] = yield* sql<{ sequence: number }>`
+      INSERT INTO orchestration_events (
+        event_id, aggregate_kind, stream_id, stream_version, event_type,
+        occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+      ) VALUES (
+        'thread-caught-up:0', 'thread', ${threadId}, 0, 'provider-session.detached',
+        ${now}, 'server', ${JSON.stringify({ providerSessionId: "session:1", detachedAt: now })},
+        '{}', 2
+      ) RETURNING sequence
+    `;
+      const head = inserted!.sequence;
+
+      const firstChunk = yield* subscribeOrchestrationV2Thread({
+        threadId,
+        afterSequence: head,
+        requestCompletionMarker: true,
+      }).pipe(
+        Effect.flatMap((stream) => Stream.toPull(stream)),
+        Effect.flatten,
+        Effect.provideService(OrchestrationEventStore.OrchestrationEventStore, {
+          ...events,
+          prunedThroughSequence: Effect.die(
+            "caught-up thread resume must skip prunedThroughSequence",
+          ),
+          getAgentReplayStats: () =>
+            Effect.die("caught-up thread resume must skip getAgentReplayStats"),
+          readAgentEvents: () => Stream.die("caught-up thread resume must skip readAgentEvents"),
+        }),
+        Effect.provideService(ThreadManagement.ThreadManagementService, {
+          ensureLegacyTranscript: () => Effect.void,
+          streamStoredEventsFrom: () => Stream.never,
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+      );
+
+      assert.deepEqual(Array.from(firstChunk), [{ kind: "synchronized" }]);
+    }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
+it.effect(
+  "bundles initial items, replay, and synchronized into Chunk #1 for thread and shell resumes",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const now = "2026-10-13T00:00:00.000Z";
+      const threadId = ThreadId.make("thread:chunk1-bundle");
+      const projectId = ProjectId.make("project:chunk1-bundle");
+      const project = {
+        id: projectId,
+        title: "Bundle",
+        workspaceRoot: "/tmp/chunk1-bundle",
+        repositoryIdentity: null,
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      const [before] = yield* sql<{ sequence: number }>`
+      INSERT INTO orchestration_events (
+        event_id, aggregate_kind, stream_id, stream_version, event_type,
+        occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+      ) VALUES (
+        'chunk1:0', 'thread', ${threadId}, 0, 'provider-session.detached',
+        ${now}, 'server', ${JSON.stringify({ providerSessionId: "s:0", detachedAt: now })},
+        '{}', 2
+      ) RETURNING sequence
+    `;
+      const [replayedThread] = yield* sql<{ sequence: number }>`
+      INSERT INTO orchestration_events (
+        event_id, aggregate_kind, stream_id, stream_version, event_type,
+        occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+      ) VALUES (
+        'chunk1:1', 'thread', ${threadId}, 1, 'provider-session.detached',
+        ${now}, 'server', ${JSON.stringify({ providerSessionId: "s:1", detachedAt: now })},
+        '{}', 2
+      ) RETURNING sequence
+    `;
+      const [replayedProject] = yield* sql<{ sequence: number }>`
+      INSERT INTO orchestration_events (
+        event_id, aggregate_kind, stream_id, stream_version, event_type,
+        occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+      ) VALUES (
+        'chunk1:2', 'project', ${projectId}, 0, 'project.created',
+        ${now}, 'server', ${JSON.stringify({
+          projectId,
+          title: project.title,
+          workspaceRoot: project.workspaceRoot,
+          defaultModelSelection: null,
+          scripts: [],
+          createdAt: now,
+          updatedAt: now,
+        })}, '{}', 2
+      ) RETURNING sequence
+    `;
+
+      const threadFirstChunk = yield* subscribeOrchestrationV2Thread({
+        threadId,
+        afterSequence: before!.sequence,
+        requestCompletionMarker: true,
+      }).pipe(
+        Effect.flatMap((stream) => Stream.toPull(stream)),
+        Effect.flatten,
+        Effect.provideService(ThreadManagement.ThreadManagementService, {
+          ensureLegacyTranscript: () => Effect.void,
+          streamStoredEventsFrom: () => Stream.never,
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+      );
+      assert.deepEqual(
+        threadFirstChunk.map((item) => item.kind),
+        ["event", "synchronized"],
+      );
+      assert.equal(
+        threadFirstChunk[0]?.kind === "event" ? threadFirstChunk[0].sequence : -1,
+        replayedThread!.sequence,
+      );
+
+      const shellFirstChunk = yield* subscribeOrchestrationV2Shell({
+        afterSequence: before!.sequence,
+        requestCompletionMarker: true,
+      }).pipe(
+        Effect.flatMap((stream) => Stream.toPull(stream)),
+        Effect.flatten,
+        Effect.provideService(ThreadManagement.ThreadManagementService, {
+          listActiveSubagentThreadIds: () => Effect.succeed([]),
+          getThreadShell: () => Effect.succeed(null),
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+        Effect.provideService(ProjectStore.ProjectStoreV2, {
+          listShells: () => Effect.succeed([project]),
+        } as unknown as ProjectStore.ProjectStoreV2["Service"]),
+        Effect.provideService(ProjectService.ProjectService, {
+          getShell: () => Effect.succeedSome(project),
+        } as unknown as ProjectService.ProjectService["Service"]),
+        Effect.provideServiceEffect(
+          ProjectEnrichment.ProjectEnrichmentService,
+          PubSub.unbounded().pipe(
+            Effect.map(
+              (changes) =>
+                ({
+                  subscribeChanges: PubSub.subscribe(changes),
+                  getAvailable: () =>
+                    Effect.succeed({
+                      repositoryIdentity: null,
+                      repositoryIdentityResolved: true,
+                    }),
+                }) as unknown as ProjectEnrichment.ProjectEnrichmentService["Service"],
+            ),
+          ),
+        ),
+      );
+      // Project metadata enrichment + replayed thread/project deltas + synchronized all land in Chunk #1.
+      assert.deepEqual(
+        shellFirstChunk.map((item) => item.kind),
+        ["snapshot", "thread.removed", "project.updated", "synchronized"],
+      );
+      assert.equal(
+        shellFirstChunk[2]?.kind === "project.updated" ? shellFirstChunk[2].sequence : -1,
+        replayedProject!.sequence,
+      );
+    }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );

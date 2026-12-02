@@ -46,36 +46,6 @@ class InvalidThreadCache extends Schema.TaggedError<InvalidThreadCache>()(
 const decodeCompactSchema = Schema.decodeUnknownEffect(StoredCompactThreadSnapshot);
 const decodeFullSchema = Schema.decodeUnknownEffect(StoredOrchestrationThreadSnapshot);
 
-const KNOWN_TURN_ITEM_TYPES = new Set([
-  "notification",
-  "user_message",
-  "assistant_message",
-  "reasoning",
-  "proposed_plan",
-  "todo_list",
-  "user_input_request",
-  "file_change",
-  "command_execution",
-  "file_search",
-  "web_search",
-  "approval_request",
-  "checkpoint",
-  "run_interrupt_request",
-  "run_interrupt_result",
-  "system_notice",
-  "error",
-  "compaction",
-  "handoff",
-  "fork",
-  "thread_created",
-  "secret_request",
-  "link_request",
-  "feedback_request",
-  "handoff_request",
-  "subagent",
-  "dynamic_tool",
-]);
-
 const OPTIONAL_NULLABLE_APP_THREAD_DATE_KEYS = [
   "unsettledAt",
   "snoozedUntil",
@@ -128,12 +98,45 @@ function hydrateArrayDates(
   return true;
 }
 
+function normalizeNotificationSource(record: Record<string, unknown>, key: string): boolean {
+  const source = record[key];
+  if (!Predicate.isObject(source)) return false;
+  const src = source as Record<string, unknown>;
+  if (src.kind === "background_task" && src.work === "subagent") {
+    if (
+      src.childThreadId !== undefined &&
+      (typeof src.childThreadId !== "string" || src.childThreadId.trim().length === 0)
+    ) {
+      return false;
+    }
+    record[key] =
+      src.childThreadId === undefined
+        ? { kind: "subagent" }
+        : { kind: "subagent", childThreadId: src.childThreadId };
+    return true;
+  }
+  if (src.kind === "background_command") {
+    record[key] = { kind: "command" };
+    return true;
+  }
+  if (
+    src.kind === "delegated_task" ||
+    src.kind === "subagent" ||
+    src.kind === "command" ||
+    src.kind === "monitor" ||
+    src.kind === "system" ||
+    (src.kind === "background_task" && src.work === undefined)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function hydrateTurnItem(record: Record<string, unknown>): boolean {
   if (
     typeof record.id !== "string" ||
     typeof record.threadId !== "string" ||
     typeof record.type !== "string" ||
-    !KNOWN_TURN_ITEM_TYPES.has(record.type) ||
     typeof record.ordinal !== "number" ||
     typeof record.status !== "string"
   ) {
@@ -146,10 +149,100 @@ function hydrateTurnItem(record: Record<string, unknown>): boolean {
   ) {
     return false;
   }
-  if (record.type === "run_interrupt_request" && !hydrateOptionalDate(record, "unresponsiveAt")) {
-    return false;
+  switch (record.type) {
+    case "notification":
+      return normalizeNotificationSource(record, "source") && typeof record.summary === "string";
+    case "user_message":
+      return (
+        typeof record.messageId === "string" &&
+        typeof record.text === "string" &&
+        Array.isArray(record.attachments)
+      );
+    case "assistant_message":
+      return (
+        typeof record.messageId === "string" &&
+        typeof record.text === "string" &&
+        typeof record.streaming === "boolean"
+      );
+    case "reasoning":
+      return typeof record.text === "string" && typeof record.streaming === "boolean";
+    case "proposed_plan":
+      return (
+        typeof record.planId === "string" &&
+        typeof record.markdown === "string" &&
+        typeof record.streaming === "boolean"
+      );
+    case "todo_list":
+      return typeof record.planId === "string" && Array.isArray(record.steps);
+    case "user_input_request":
+      return typeof record.requestId === "string" && Array.isArray(record.questions);
+    case "file_change":
+      return typeof record.fileName === "string" && record.fileName.trim().length > 0;
+    case "command_execution":
+      return typeof record.input === "string";
+    case "file_search":
+    case "web_search":
+      return true;
+    case "approval_request":
+      return typeof record.requestId === "string" && typeof record.requestKind === "string";
+    case "checkpoint":
+      return (
+        typeof record.checkpointId === "string" &&
+        typeof record.scopeId === "string" &&
+        Array.isArray(record.files)
+      );
+    case "run_interrupt_request":
+      return typeof record.message === "string" && hydrateOptionalDate(record, "unresponsiveAt");
+    case "run_interrupt_result":
+    case "system_notice":
+      return typeof record.message === "string";
+    case "error":
+      return Predicate.isObject(record.failure);
+    case "compaction":
+      return record.driver === null || typeof record.driver === "string";
+    case "handoff":
+      return (
+        typeof record.contextHandoffId === "string" &&
+        Array.isArray(record.fromProviderThreadIds) &&
+        typeof record.toProviderThreadId === "string" &&
+        Array.isArray(record.fromProviderInstanceIds) &&
+        typeof record.toProviderInstanceId === "string" &&
+        typeof record.strategy === "string"
+      );
+    case "fork":
+      return Predicate.isObject(record.source) && typeof record.targetThreadId === "string";
+    case "thread_created":
+      return (
+        typeof record.targetThreadId === "string" &&
+        typeof record.targetProviderInstanceId === "string" &&
+        typeof record.targetModel === "string"
+      );
+    case "secret_request":
+      return (
+        typeof record.label === "string" &&
+        typeof record.reason === "string" &&
+        typeof record.secretStatus === "string"
+      );
+    case "link_request":
+      return typeof record.reason === "string" && typeof record.linkStatus === "string";
+    case "feedback_request":
+      return Predicate.isObject(record.preview) && typeof record.feedbackStatus === "string";
+    case "handoff_request":
+      return typeof record.handoffStatus === "string";
+    case "subagent":
+      return (
+        typeof record.subagentId === "string" &&
+        typeof record.origin === "string" &&
+        typeof record.driver === "string" &&
+        typeof record.providerInstanceId === "string" &&
+        typeof record.prompt === "string" &&
+        (record.result === null || typeof record.result === "string")
+      );
+    case "dynamic_tool":
+      return record.toolName === null || typeof record.toolName === "string";
+    default:
+      return false;
   }
-  return true;
 }
 
 function hydrateTrustedThreadProjection(raw: unknown): boolean {
@@ -249,10 +342,20 @@ function hydrateTrustedThreadProjection(raw: unknown): boolean {
       projection.runtimeRequests,
       (row) => hydrateRequiredDate(row, "createdAt") && hydrateNullableDate(row, "resolvedAt"),
     ) ||
-    !hydrateArrayDates(
-      projection.messages,
-      (row) => hydrateRequiredDate(row, "createdAt") && hydrateRequiredDate(row, "updatedAt"),
-    ) ||
+    !hydrateArrayDates(projection.messages, (row) => {
+      if (!hydrateRequiredDate(row, "createdAt") || !hydrateRequiredDate(row, "updatedAt")) {
+        return false;
+      }
+      if (row.notification !== undefined) {
+        if (
+          !Predicate.isObject(row.notification) ||
+          !normalizeNotificationSource(row.notification as Record<string, unknown>, "source")
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }) ||
     !Array.isArray(projection.plans) ||
     !hydrateArrayDates(projection.turnItems, hydrateTurnItem) ||
     !hydrateArrayDates(projection.checkpointScopes, (row) =>
@@ -274,7 +377,9 @@ function hydrateTrustedThreadProjection(raw: unknown): boolean {
       projection.visibleTurnItems,
       (row) =>
         typeof row.position === "number" &&
-        (row.visibility === "local" || row.visibility === "inherited") &&
+        (row.visibility === "local" ||
+          row.visibility === "inherited" ||
+          row.visibility === "synthetic") &&
         typeof row.sourceThreadId === "string" &&
         typeof row.sourceItemId === "string" &&
         Predicate.isObject(row.item) &&

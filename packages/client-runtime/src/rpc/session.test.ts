@@ -1489,4 +1489,127 @@ describe("RpcSessionFactory", () => {
       expect(error).toMatchObject({ _tag: "ConnectionBlockedError", reason: "configuration" });
     }),
   );
+
+  it.effect(
+    "never stamps boot cursor digest onto an uncoupled EnvironmentCacheStore.loadServerConfig",
+    () =>
+      Effect.gen(function* () {
+        const sentChanges = yield* Queue.unbounded<void>();
+        const sockets = Object.assign([] as TestWebSocket[], {
+          changes: yield* Queue.unbounded<void>(),
+        });
+        let loadServerConfigCalls = 0;
+        const staleConfig: ServerConfigType = { ...SERVER_CONFIG, cwd: "/stale/uncoupled" };
+        const layer = RpcSession.layer({}).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(Socket.WebSocketConstructor, (url) => {
+                const socket = new TestWebSocket(url, sentChanges);
+                sockets.push(socket);
+                Queue.offerUnsafe(sockets.changes, undefined);
+                return socket as unknown as globalThis.WebSocket;
+              }),
+              // No ServerConfigDigestCache provided — only uncoupled EnvironmentCacheStore!
+              Layer.mock(Persistence.EnvironmentCacheStore)({
+                readBootSyncCursorSync: () => ({ knownConfigDigest: "cursor-v2" }),
+                loadServerConfig: () => {
+                  loadServerConfigCalls += 1;
+                  return Effect.succeedSome(staleConfig);
+                },
+              }),
+            ),
+          ),
+        );
+        const factory = yield* RpcSession.RpcSessionFactory.pipe(Effect.provide(layer));
+        const session = yield* factory.connect(PREPARED);
+        const ready = yield* Effect.forkChild(session.ready);
+        const socket = yield* awaitSocket(sockets);
+        socket.open();
+
+        // Without an atomic ServerConfigDigestCache, knownConfigDigest must not be sent at all.
+        const req = yield* awaitRequest(socket, 0);
+        expect(req.payload).not.toHaveProperty("knownConfigDigest");
+        socket.serverMessage(
+          encodeJson({
+            _tag: "Chunk",
+            requestId: req.id,
+            values: [{ version: 1, type: "snapshot", config: ENCODED_SERVER_CONFIG }],
+          }),
+        );
+        yield* Fiber.join(ready);
+        expect((yield* session.initialConfig).cwd).toBe(SERVER_CONFIG.cwd);
+        expect(loadServerConfigCalls).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "falls back to a full snapshot when atomic ServerConfigDigestCache digest mismatches boot cursor",
+    () =>
+      Effect.gen(function* () {
+        const sentChanges = yield* Queue.unbounded<void>();
+        const sockets = Object.assign([] as TestWebSocket[], {
+          changes: yield* Queue.unbounded<void>(),
+        });
+        const releaseLoad = yield* Deferred.make<void>();
+        const staleConfig: ServerConfigType = { ...SERVER_CONFIG, cwd: "/stale/config" };
+        const layer = RpcSession.layer({}).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(Socket.WebSocketConstructor, (url) => {
+                const socket = new TestWebSocket(url, sentChanges);
+                sockets.push(socket);
+                Queue.offerUnsafe(sockets.changes, undefined);
+                return socket as unknown as globalThis.WebSocket;
+              }),
+              Layer.succeed(RpcSession.ServerConfigDigestCache, {
+                get: () =>
+                  Deferred.await(releaseLoad).pipe(
+                    Effect.as(Option.some({ digest: "older-digest-v1", config: staleConfig })),
+                  ),
+                set: () => Effect.void,
+              }),
+              Layer.mock(Persistence.EnvironmentCacheStore)({
+                readBootSyncCursorSync: () => ({ knownConfigDigest: "newer-digest-v2" }),
+              }),
+            ),
+          ),
+        );
+        const factory = yield* RpcSession.RpcSessionFactory.pipe(Effect.provide(layer));
+        const session = yield* factory.connect(PREPARED);
+        const ready = yield* Effect.forkChild(session.ready);
+        const socket = yield* awaitSocket(sockets);
+        socket.open();
+
+        const firstReq = yield* awaitRequest(socket, 0);
+        expect(firstReq.payload).toMatchObject({ knownConfigDigest: "newer-digest-v2" });
+        socket.serverMessage(
+          encodeJson({
+            _tag: "Chunk",
+            requestId: firstReq.id,
+            values: [
+              {
+                version: 1,
+                type: "snapshot-unchanged",
+                configDigest: "newer-digest-v2",
+                environment: ENCODED_SERVER_CONFIG.environment,
+              },
+            ],
+          }),
+        );
+        // Atomic cache resolves with older-digest-v1 != newer-digest-v2 -> must reject stale config!
+        yield* Deferred.succeed(releaseLoad, undefined);
+
+        const fallbackReq = yield* awaitRequest(socket, 1);
+        expect(fallbackReq.payload).not.toHaveProperty("knownConfigDigest");
+        socket.serverMessage(
+          encodeJson({
+            _tag: "Chunk",
+            requestId: fallbackReq.id,
+            values: [{ version: 1, type: "snapshot", config: ENCODED_SERVER_CONFIG }],
+          }),
+        );
+        yield* Fiber.join(ready);
+        expect((yield* session.initialConfig).cwd).toBe(SERVER_CONFIG.cwd);
+      }),
+  );
 });

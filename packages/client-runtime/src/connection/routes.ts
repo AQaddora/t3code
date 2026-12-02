@@ -146,7 +146,9 @@ export function routeKeepsItsHost(route: ConnectionRoute): boolean {
 export function addressKeepsItsHost(httpBaseUrl: string): boolean {
   try {
     const url = new URL(httpBaseUrl);
-    return url.protocol === "https:" || isLocalLoopbackHost(url.hostname);
+    return (
+      url.protocol === "https:" || (url.protocol === "http:" && isLocalLoopbackHost(url.hostname))
+    );
   } catch {
     return false;
   }

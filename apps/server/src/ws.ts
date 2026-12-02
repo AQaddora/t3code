@@ -1124,10 +1124,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           ),
         );
 
-    const completionMarker =
-      input.requestCompletionMarker === true
-        ? Stream.make({ kind: "synchronized" as const })
-        : Stream.empty;
+    const synchronizedSuffix: ReadonlyArray<OrchestrationV2ThreadStreamItem> =
+      input.requestCompletionMarker === true ? [{ kind: "synchronized" as const }] : [];
 
     const snapshotThenLive = Effect.fn("ws.orchestrationV2.threadSnapshotThenLive")(function* () {
       const useBoundedSnapshot = shouldUseBoundedThreadSnapshot(input);
@@ -1165,11 +1163,10 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
               projection: dedupeBodies ? dedupeSnapshotBodies(projection) : projection,
             };
           })();
-      return rpcInitialItems([snapshotItem]).pipe(
-        Stream.concat(completionMarker),
-        Stream.concat(eventStreamFrom(snapshotSequence)),
-        withLiveDedupe,
-      );
+      return rpcInitialItems<OrchestrationV2ThreadStreamItem>([
+        snapshotItem,
+        ...synchronizedSuffix,
+      ]).pipe(Stream.concat(eventStreamFrom(snapshotSequence)), withLiveDedupe);
     });
 
     // Subscribe before reading persisted events to retain concurrent publishes; clients dedupe overlap by sequence.
@@ -1184,6 +1181,13 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
             }),
         ),
       );
+      // Caught-up thread resumes miss nothing, even below the pruned boundary: skip stats and replay completely.
+      if (input.afterSequence === highWater) {
+        return rpcInitialItems<OrchestrationV2ThreadStreamItem>(synchronizedSuffix).pipe(
+          Stream.concat(eventStreamFrom(highWater)),
+          withLiveDedupe,
+        );
+      }
       const prunedThrough = yield* applicationEvents.prunedThroughSequence.pipe(
         Effect.mapError(
           (cause) =>
@@ -1194,11 +1198,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
             }),
         ),
       );
-      // An idle thread's cursor sits at its own high-water: nothing was missed, so replay nothing.
-      if (
-        input.afterSequence > highWater ||
-        (input.afterSequence < highWater && input.afterSequence < prunedThrough)
-      ) {
+      if (input.afterSequence > highWater || input.afterSequence < prunedThrough) {
         return yield* snapshotThenLive();
       }
       const stats = yield* applicationEvents
@@ -1242,18 +1242,17 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       const replayed = yield* loadReplayThrough(input.afterSequence, highWater);
       // Pruning publishes its boundary before deleting, so a pass during the read shows up here.
       if (
-        input.afterSequence < highWater &&
         input.afterSequence <
-          (yield* applicationEvents.prunedThroughSequence.pipe(
-            Effect.mapError(
-              (cause) =>
-                new OrchestrationV2GetThreadProjectionError({
-                  threadId: input.threadId,
-                  message: `Failed to prepare orchestration V2 thread ${input.threadId} replay`,
-                  cause,
-                }),
-            ),
-          ))
+        (yield* applicationEvents.prunedThroughSequence.pipe(
+          Effect.mapError(
+            (cause) =>
+              new OrchestrationV2GetThreadProjectionError({
+                threadId: input.threadId,
+                message: `Failed to prepare orchestration V2 thread ${input.threadId} replay`,
+                cause,
+              }),
+          ),
+        ))
       ) {
         return yield* snapshotThenLive();
       }
@@ -1271,11 +1270,10 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       if (plan.mode === "snapshot") {
         return yield* snapshotThenLive();
       }
-      return rpcInitialItems(replay).pipe(
-        Stream.concat(completionMarker),
-        Stream.concat(eventStreamFrom(highWater)),
-        withLiveDedupe,
-      );
+      return rpcInitialItems<OrchestrationV2ThreadStreamItem>([
+        ...replay,
+        ...synchronizedSuffix,
+      ]).pipe(Stream.concat(eventStreamFrom(highWater)), withLiveDedupe);
     }
 
     return yield* snapshotThenLive();
@@ -1471,43 +1469,29 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       ),
     );
 
-    // Subscribe before loading for racing enrichments; initial refresh covers pre-subscription completions and cold HTTP snapshots.
-    const completionMarker =
-      input.requestCompletionMarker === true
-        ? Stream.make({ kind: "synchronized" as const })
-        : Stream.empty;
+    // Subscribe before loading for racing enrichments; bundle initial items + replay + synchronized
+    // into Chunk #1 so RpcServer's per-chunk Ack latch never stalls initial sync across extra RTTs.
+    const synchronizedSuffix: ReadonlyArray<OrchestrationV2ShellStreamItem> =
+      input.requestCompletionMarker === true ? [{ kind: "synchronized" as const }] : [];
     const initialSnapshotItems = (loaded: {
       readonly snapshot: OrchestrationV2ShellSnapshot;
       readonly resolvedRepositoryIdentityRoots: ReadonlyArray<string>;
     }) =>
-      rpcInitialItems(
-        shellStreamItemsFromInitialSnapshot({
+      rpcInitialItems<OrchestrationV2ShellStreamItem>([
+        ...shellStreamItemsFromInitialSnapshot({
           snapshot: loaded.snapshot,
           resolvedRepositoryIdentityRoots: loaded.resolvedRepositoryIdentityRoots,
           projectIdentities: projectIdentitiesDigest(loaded.snapshot.projects),
         }),
-      );
-    const initialEnrichmentItems = (loaded: {
-      readonly snapshot: OrchestrationV2ShellSnapshot;
-      readonly resolvedRepositoryIdentityRoots: ReadonlyArray<string>;
-    }) =>
-      rpcInitialItems(
-        shellStreamItemsFromResumeSnapshot({
-          snapshot: loaded.snapshot,
-          resolvedRepositoryIdentityRoots: loaded.resolvedRepositoryIdentityRoots,
-          projectIdentities: projectIdentitiesDigest(loaded.snapshot.projects),
-        }),
-      );
-    // Drain initial frames before merging enrichment with live events so marked refreshes cannot precede the initial frame.
-    const completionThenLive = (afterSequence: number) =>
-      Stream.concat(completionMarker, liveFrom(afterSequence));
+        ...synchronizedSuffix,
+      ]);
 
     const stream = yield* Effect.gen(function* () {
       if (input.afterSequence === undefined) {
         const loaded = yield* loadSnapshot();
         return composeShellStreamWithEnrichment({
           initial: initialSnapshotItems(loaded),
-          tail: completionThenLive(loaded.snapshot.snapshotSequence),
+          tail: liveFrom(loaded.snapshot.snapshotSequence),
           enrichment: enrichmentRefreshes,
         });
       }
@@ -1522,7 +1506,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
               const loaded = yield* loadSnapshot();
               return composeShellStreamWithEnrichment({
                 initial: initialSnapshotItems(loaded),
-                tail: completionThenLive(loaded.snapshot.snapshotSequence),
+                tail: liveFrom(loaded.snapshot.snapshotSequence),
                 enrichment: enrichmentRefreshes,
               });
             });
@@ -1534,7 +1518,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       const projectMetadata = yield* Effect.forkChild(loadProjectMetadataSnapshot(highWater), {
         startImmediately: true,
       });
-      let tail = completionThenLive(highWater);
+      let replayedItems: ReadonlyArray<OrchestrationV2ShellStreamItem> = [];
       if (input.afterSequence < highWater) {
         yield* ensureSubagentThreadIdsLoaded;
         // Read before replying: the range is budgeted above, and a prune pass during the read
@@ -1552,22 +1536,29 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
           yield* Fiber.interrupt(projectMetadata);
           return yield* fromSnapshot;
         }
-        tail = Stream.concat(
-          toShellStream(Stream.fromIterable(replayed.map(toShellApplicationEvent))),
-          tail,
-        );
+        if (replayed.length > 0) {
+          replayedItems = yield* Stream.runCollect(
+            toShellStream(Stream.fromIterable(replayed.map(toShellApplicationEvent))),
+          ).pipe(Effect.onError(() => Fiber.interrupt(projectMetadata)));
+        }
       }
       const loaded = yield* Fiber.join(projectMetadata);
-      return composeShellStreamWithEnrichment({
-        initial: initialEnrichmentItems({
-          snapshot: loaded.snapshot,
-          resolvedRepositoryIdentityRoots: resumeIdentityRoots({
-            projects: loaded.snapshot.projects,
-            resolvedRepositoryIdentityRoots: loaded.resolvedRepositoryIdentityRoots,
-            knownProjectIdentities: input.knownProjectIdentities,
-          }),
+      const resumeEnrichmentItems = shellStreamItemsFromResumeSnapshot({
+        snapshot: loaded.snapshot,
+        resolvedRepositoryIdentityRoots: resumeIdentityRoots({
+          projects: loaded.snapshot.projects,
+          resolvedRepositoryIdentityRoots: loaded.resolvedRepositoryIdentityRoots,
+          knownProjectIdentities: input.knownProjectIdentities,
         }),
-        tail,
+        projectIdentities: projectIdentitiesDigest(loaded.snapshot.projects),
+      });
+      return composeShellStreamWithEnrichment({
+        initial: rpcInitialItems<OrchestrationV2ShellStreamItem>([
+          ...resumeEnrichmentItems,
+          ...replayedItems,
+          ...synchronizedSuffix,
+        ]),
+        tail: liveFrom(highWater),
         enrichment: enrichmentRefreshes,
       });
     }).pipe(

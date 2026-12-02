@@ -10,6 +10,7 @@ import {
 import { pullRequestRoutingConnectionKey } from "./pullRequestRoutingPermissions.ts";
 import { BearerConnectionTarget, RelayConnectionTarget } from "./model.ts";
 import {
+  addressKeepsItsHost,
   connectionRouteId,
   connectionRouteKind,
   connectionRouteLabel,
@@ -102,6 +103,10 @@ describe("connection routes", () => {
     expect(routeKeepsItsHost(LAN)).toBe(false);
     expect(routeKeepsItsHost(direct("http", "http://desk.example.com/"))).toBe(false);
     expect(routeKeepsItsHost(RELAY)).toBe(false);
+    expect(addressKeepsItsHost("http://127.0.0.1:3773/")).toBe(true);
+    expect(addressKeepsItsHost("https://desk.example.com/")).toBe(true);
+    expect(addressKeepsItsHost("ftp://127.0.0.1/")).toBe(false);
+    expect(addressKeepsItsHost("file://localhost/tmp")).toBe(false);
   });
 
   it("treats only loopback and LAN addresses as nearby", () => {

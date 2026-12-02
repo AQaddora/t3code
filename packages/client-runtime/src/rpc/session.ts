@@ -16,6 +16,7 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -30,6 +31,11 @@ import * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
 
+import {
+  bootstrapFramePayloadsOf,
+  gateSocketReader,
+  makeBootstrapProtocolAdapter,
+} from "./bootstrapProtocol.ts";
 import { makeWsRpcProtocolClient, PING_TIMEOUT, type WsRpcProtocolClient } from "./protocol.ts";
 import { NETWORK_BLOCKING_HINT, UNRESPONSIVE_HOST_HINT } from "../errors/network.ts";
 import type {
@@ -336,18 +342,38 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     // from this session's one socket.
     let inboundFrames = 0;
     let awaitingReply = false;
+    const readerReadyLatch = Latch.makeUnsafe(false);
+    const socketCreated = Deferred.makeUnsafe<void>();
+    let registerBootstrapFrames:
+      | ((payloads: ReadonlyArray<string> | undefined) => void)
+      | undefined;
+    let pendingBootstrapPayloads: ReadonlyArray<string> | undefined;
+    let socketWasCreated = false;
     const countingWebSocketConstructor: typeof webSocketConstructor = (url, options) => {
-      const opened = webSocketConstructor(url, options);
-      socket = opened;
-      opened.addEventListener("message", () => {
-        inboundFrames += 1;
-        awaitingReply = false;
-      });
-      return opened;
+      try {
+        const opened = webSocketConstructor(url, options);
+        socket = opened;
+        socketWasCreated = true;
+        const bootstrapPayloads = bootstrapFramePayloadsOf(opened);
+        if (registerBootstrapFrames !== undefined) {
+          registerBootstrapFrames(bootstrapPayloads);
+        } else {
+          pendingBootstrapPayloads = bootstrapPayloads;
+        }
+        opened.addEventListener("message", () => {
+          inboundFrames += 1;
+          awaitingReply = false;
+        });
+        return opened;
+      } finally {
+        Deferred.doneUnsafe(socketCreated, Exit.void);
+      }
     };
     const layerSocket = Layer.effect(
       Socket.Socket,
-      Effect.map(Effect.service(Socket.Socket), joinSocketFrameParts),
+      Effect.map(Effect.service(Socket.Socket), (rawSocket) =>
+        gateSocketReader(joinSocketFrameParts(rawSocket), readerReadyLatch),
+      ),
     ).pipe(
       Layer.provide(
         Socket.layerWebSocket(sessionSocketUrl(connection.socketUrl), {
@@ -359,31 +385,53 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     );
     const layerProtocol = Layer.effect(
       RpcClient.Protocol,
-      RpcClient.makeProtocolSocket({
-        pingInterval: options.pingInterval,
-        pingTimeout: PING_TIMEOUT,
-        retryTransientErrors: false,
-        retryPolicy: Schedule.recurs(0),
-        // RpcClient runs this before it fails the open requests.
-        onPingTimeout: Effect.sync(() => {
-          pingTimedOut = true;
-        }),
-      }).pipe(
+      Effect.gen(function* () {
+        const scope = yield* Effect.scope;
+        const baseProtocol = yield* RpcClient.makeProtocolSocket({
+          pingInterval: options.pingInterval,
+          pingTimeout: PING_TIMEOUT,
+          retryTransientErrors: false,
+          retryPolicy: Schedule.recurs(0),
+          // RpcClient runs this before it fails the open requests.
+          onPingTimeout: Effect.sync(() => {
+            pingTimedOut = true;
+          }),
+        });
         // Teardown sends an interrupt per open stream, and a write to a closed
         // socket waits out the client's 1s interrupt timeout before reconnecting.
         // Requests still go through, so they fail with the protocol error.
-        Effect.map((protocol) => ({
-          ...protocol,
+        const guardedProtocol: RpcClient.Protocol["Service"] = {
+          ...baseProtocol,
           send: (clientId, request, transferables) =>
-            request._tag === "Request"
-              ? Effect.sync(() => {
-                  awaitingReply = true;
-                }).pipe(Effect.andThen(protocol.send(clientId, request, transferables)))
-              : Deferred.isDoneUnsafe(disconnected)
-                ? Effect.void
-                : protocol.send(clientId, request, transferables),
-        })),
-      ),
+            request._tag === "Request" || !Deferred.isDoneUnsafe(disconnected)
+              ? baseProtocol.send(clientId, request, transferables)
+              : Effect.void,
+        };
+        const adapter = yield* makeBootstrapProtocolAdapter({
+          protocol: guardedProtocol,
+          scope,
+          readerReadyLatch,
+          awaitSocketCreated: Deferred.await(socketCreated),
+          onReplayedFrame: () => {
+            inboundFrames += 1;
+            awaitingReply = false;
+          },
+        });
+        registerBootstrapFrames = adapter.registerSentFrames;
+        if (socketWasCreated) {
+          adapter.registerSentFrames(pendingBootstrapPayloads);
+          pendingBootstrapPayloads = undefined;
+        }
+        return {
+          ...adapter.protocol,
+          send: Effect.fnUntraced(function* (clientId, request, transferables) {
+            if (request._tag === "Request") {
+              awaitingReply = true;
+            }
+            return yield* adapter.protocol.send(clientId, request, transferables);
+          }),
+        };
+      }),
     ).pipe(
       Layer.provide(
         Layer.mergeAll(
@@ -421,8 +469,8 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     let closingSession = false;
     const configRequestedAtMs = yield* Clock.currentTimeMillis;
 
-    // Resolve cached ServerConfig + digest synchronously when available (RAM or sync platform hook),
-    // or seed knownConfigDigest from boot sync cursor while loading the cached config in parallel.
+    // Resolve cached ServerConfig + digest atomically from RAM or ServerConfigDigestCache.
+    // Never stamp a boot cursor digest onto an uncoupled EnvironmentCacheStore.loadServerConfig().
     const memoryEntry = memoryDigestCache.get(connection.environmentId);
     const syncExternalEntry =
       memoryEntry === undefined
@@ -432,29 +480,18 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       memoryDigestCache.set(connection.environmentId, syncExternalEntry);
     }
     const immediateEntry = memoryEntry ?? syncExternalEntry;
+    const hasAsyncAtomicCache =
+      immediateEntry === undefined && externalDigestCache.get !== undefined;
     const bootDigest =
-      immediateEntry === undefined && Option.isSome(cacheStore)
+      hasAsyncAtomicCache && Option.isSome(cacheStore)
         ? cacheStore.value.readBootSyncCursorSync?.(connection.environmentId)?.knownConfigDigest
         : undefined;
     const asyncCachedEntry =
-      immediateEntry === undefined &&
-      (externalDigestCache.get !== undefined ||
-        (bootDigest !== undefined && Option.isSome(cacheStore)))
-        ? yield* (
-            externalDigestCache.get !== undefined
-              ? externalDigestCache.get(connection.environmentId)
-              : Option.isSome(cacheStore) && bootDigest !== undefined
-                ? cacheStore.value.loadServerConfig(connection.environmentId).pipe(
-                    Effect.map(
-                      Option.map((config): CachedServerConfigEntry => ({
-                        config,
-                        digest: bootDigest,
-                      })),
-                    ),
-                    Effect.orElseSucceed(() => Option.none<CachedServerConfigEntry>()),
-                  )
-                : Effect.succeedNone
-          ).pipe(Effect.forkScoped({ startImmediately: true }))
+      hasAsyncAtomicCache && externalDigestCache.get !== undefined
+        ? yield* externalDigestCache.get(connection.environmentId).pipe(
+            Effect.orElseSucceed(() => Option.none<CachedServerConfigEntry>()),
+            Effect.forkScoped({ startImmediately: true }),
+          )
         : undefined;
     // When async get() finished synchronously (e.g. in-memory test store), use it right away.
     const polledAsyncEntry =
