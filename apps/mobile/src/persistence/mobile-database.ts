@@ -218,20 +218,36 @@ const makeAvailable = Effect.gen(function* () {
   return MobileDatabase.of({
     loadCache: Effect.fn("MobileDatabase.loadCache")(function* (environmentId, kind, cacheKey) {
       const now = yield* Clock.currentTimeMillis;
-      const row = yield* Effect.tryPromise({
-        try: () =>
-          database.getFirstAsync<{ readonly payload: string }>(
-            `SELECT payload
+      const sql = `SELECT payload
                      FROM client_cache
                      WHERE environment_id = ? AND kind = ? AND cache_key = ?
-                       AND (kind != 'pull-request' OR updated_at >= ?)`,
-            environmentId,
-            kind,
-            cacheKey,
-            now - 30 * 24 * 60 * 60_000,
-          ),
-        catch: databaseError("load-cache"),
-      });
+                       AND (kind != 'pull-request' OR updated_at >= ?)`;
+      const minUpdatedAt = now - 30 * 24 * 60 * 60_000;
+      const row =
+        (kind === "shell" || kind === "server-config") &&
+        typeof database.getFirstSync === "function"
+          ? yield* Effect.try({
+              try: () =>
+                database.getFirstSync<{ readonly payload: string }>(
+                  sql,
+                  environmentId,
+                  kind,
+                  cacheKey,
+                  minUpdatedAt,
+                ),
+              catch: databaseError("load-cache"),
+            })
+          : yield* Effect.tryPromise({
+              try: () =>
+                database.getFirstAsync<{ readonly payload: string }>(
+                  sql,
+                  environmentId,
+                  kind,
+                  cacheKey,
+                  minUpdatedAt,
+                ),
+              catch: databaseError("load-cache"),
+            });
       return Option.fromNullishOr(row?.payload);
     }),
     listCache: Effect.fn("MobileDatabase.listCache")((kind) =>

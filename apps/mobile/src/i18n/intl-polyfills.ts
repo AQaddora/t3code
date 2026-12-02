@@ -1,16 +1,14 @@
 // GT validates every locale with Intl.Locale and English Intl.DisplayNames, and selects every plural
-// branch with Intl.PluralRules; Hermes has none of them, so plural messages would render as raw ICU.
-// gt-react-native's Babel plugin would inject these; plain imports keep the Metro and Babel config unchanged.
-import "@formatjs/intl-getcanonicallocales/polyfill";
-import "@formatjs/intl-locale/polyfill";
-// Skip shouldPolyfill(): when native Intl.PluralRules is missing, FormatJS runs
-// intl-localematcher across the full generated locale lists on every Hermes cold start.
-// Intl.DisplayNames is only needed for non-standard locales or Settings > Voice; install it
-// lazily on first access so its large English locale-data table stays off the cold-start path.
-import "@formatjs/intl-pluralrules/polyfill-force";
-// Eagerly load only English at cold start; non-English plural rules load lazily alongside catalogs.
-import "@formatjs/intl-pluralrules/locale-data/en";
+// branch with Intl.PluralRules; Hermes on iOS lacks them, while Android API 36 has native ICU.
+// Install missing polyfills lazily where safe so FormatJS tables stay off the cold-start path.
 import { Platform } from "react-native";
+
+if (typeof Intl.getCanonicalLocales !== "function") {
+  require("@formatjs/intl-getcanonicallocales/polyfill");
+}
+if (typeof Intl.Locale !== "function") {
+  require("@formatjs/intl-locale/polyfill");
+}
 
 let displayNamesPolyfillLoaded = false;
 Object.defineProperty(Intl, "DisplayNames", {
@@ -69,6 +67,50 @@ const PLURAL_RULE_LOCALE_LOADERS: Readonly<Record<string, () => void>> = {
 };
 
 const loadedPluralRuleLanguages = new Set<string>(["en"]);
+let pluralRulesPolyfillLoaded = false;
+
+function installPluralRulesPolyfill(): typeof Intl.PluralRules {
+  if (!pluralRulesPolyfillLoaded) {
+    pluralRulesPolyfillLoaded = true;
+    require("@formatjs/intl-pluralrules/polyfill-force");
+    require("@formatjs/intl-pluralrules/locale-data/en");
+    // The polyfilled select runs decimal arithmetic on every call, and each Markdown view asks for
+    // 0 to 100 when it mounts: about 30 ms on a cold open of a thread. A category depends only on
+    // the resolved options and the number, so small counts are kept per set of options.
+    const selectPlural = Intl.PluralRules.prototype.select;
+    const pluralOptionKeys = new WeakMap<Intl.PluralRules, string>();
+    const pluralCategories = new Map<string, Array<Intl.LDMLPluralRule | undefined>>();
+    Intl.PluralRules.prototype.select = function (this: Intl.PluralRules, n: number) {
+      if (!Number.isInteger(n) || n < 0 || n > 100) return selectPlural.call(this, n);
+      let key = pluralOptionKeys.get(this);
+      if (key === undefined) {
+        key = JSON.stringify(this.resolvedOptions());
+        pluralOptionKeys.set(this, key);
+      }
+      let categories = pluralCategories.get(key);
+      if (!categories) pluralCategories.set(key, (categories = []));
+      return (categories[n] ??= selectPlural.call(this, n));
+    };
+  }
+  return Intl.PluralRules;
+}
+
+Object.defineProperty(Intl, "PluralRules", {
+  configurable: true,
+  enumerable: false,
+  get() {
+    return installPluralRulesPolyfill();
+  },
+  set(value: typeof Intl.PluralRules) {
+    pluralRulesPolyfillLoaded = true;
+    Object.defineProperty(Intl, "PluralRules", {
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value,
+    });
+  },
+});
 
 /** Loads the FormatJS Intl.PluralRules locale data for a non-English locale on demand. */
 export function ensurePluralRulesLocaleData(locale: string): void {
@@ -76,27 +118,10 @@ export function ensurePluralRulesLocaleData(locale: string): void {
   if (!language || loadedPluralRuleLanguages.has(language)) return;
   const load = PLURAL_RULE_LOCALE_LOADERS[language];
   if (!load) return;
+  installPluralRulesPolyfill();
   load();
   loadedPluralRuleLanguages.add(language);
 }
-
-// The polyfilled select runs decimal arithmetic on every call, and each Markdown view asks for
-// 0 to 100 when it mounts: about 30 ms on a cold open of a thread. A category depends only on
-// the resolved options and the number, so small counts are kept per set of options.
-const selectPlural = Intl.PluralRules.prototype.select;
-const pluralOptionKeys = new WeakMap<Intl.PluralRules, string>();
-const pluralCategories = new Map<string, Array<Intl.LDMLPluralRule | undefined>>();
-Intl.PluralRules.prototype.select = function (this: Intl.PluralRules, n: number) {
-  if (!Number.isInteger(n) || n < 0 || n > 100) return selectPlural.call(this, n);
-  let key = pluralOptionKeys.get(this);
-  if (key === undefined) {
-    key = JSON.stringify(this.resolvedOptions());
-    pluralOptionKeys.set(this, key);
-  }
-  let categories = pluralCategories.get(key);
-  if (!categories) pluralCategories.set(key, (categories = []));
-  return (categories[n] ??= selectPlural.call(this, n));
-};
 
 // Hermes on Android builds a fresh collator across JNI for every localeCompare, so sorting a few
 // hundred labels took a quarter second; one lazily constructed shared collator compares ~17x faster.

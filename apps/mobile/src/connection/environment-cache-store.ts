@@ -429,8 +429,11 @@ const makeInternal = Effect.fn("MobileEnvironmentCacheStore.make")(function* () 
 
   const cacheStore = Persistence.EnvironmentCacheStore.of({
     readBootSyncCursorSync: readBootSyncCursorForEnvironment,
-    loadShell: Effect.fn("MobileEnvironmentCache.loadShell")((environmentId) =>
-      loadDecodedCache({
+    loadShell: Effect.fn("MobileEnvironmentCache.loadShell")((environmentId) => {
+      // ProjectFavicon reads cached icons via peekProjectFaviconDataUrlSync; hydrate the full
+      // async cache in the background so it never stalls shell cache restoration or live sync.
+      void projectFaviconDatabaseCache.hydrate().catch(() => undefined);
+      return loadDecodedCache({
         database,
         environmentId,
         kind: "shell",
@@ -445,14 +448,8 @@ const makeInternal = Effect.fn("MobileEnvironmentCacheStore.make")(function* () 
                   : { ...stored.snapshot, origin: stored.origin },
               )
             : Option.none(),
-      }).pipe(
-        Effect.zipWith(
-          Effect.promise(() => projectFaviconDatabaseCache.hydrate()),
-          (snapshot) => snapshot,
-          { concurrent: true },
-        ),
-      ),
-    ),
+      });
+    }),
     saveShell: Effect.fn("MobileEnvironmentCache.saveShell")(
       function* (environmentId, snapshot, origin) {
         yield* waitUntilScrollIdle;
