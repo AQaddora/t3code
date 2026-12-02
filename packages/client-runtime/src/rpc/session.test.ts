@@ -1612,4 +1612,74 @@ describe("RpcSessionFactory", () => {
         expect((yield* session.initialConfig).cwd).toBe(SERVER_CONFIG.cwd);
       }),
   );
+
+  it.effect(
+    "resolves initialConfig and ready without waiting on slow external ServerConfigDigestCache.set",
+    () =>
+      Effect.gen(function* () {
+        const sentChanges = yield* Queue.unbounded<void>();
+        const sockets = Object.assign([] as TestWebSocket[], {
+          changes: yield* Queue.unbounded<void>(),
+        });
+        const setStarted = yield* Deferred.make<void>();
+        const releaseSet = yield* Deferred.make<void>();
+        const persistedDigests: Array<string> = [];
+        const layer = RpcSession.layer({}).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(Socket.WebSocketConstructor, (url) => {
+                const socket = new TestWebSocket(url, sentChanges);
+                sockets.push(socket);
+                Queue.offerUnsafe(sockets.changes, undefined);
+                return socket as unknown as globalThis.WebSocket;
+              }),
+              Layer.succeed(RpcSession.ServerConfigDigestCache, {
+                get: () => Effect.succeedNone,
+                set: (_environmentId, entry) =>
+                  Deferred.succeed(setStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseSet)),
+                    Effect.andThen(
+                      Effect.sync(() => {
+                        persistedDigests.push(entry.digest);
+                      }),
+                    ),
+                  ),
+              }),
+            ),
+          ),
+        );
+        const factory = yield* RpcSession.RpcSessionFactory.pipe(Effect.provide(layer));
+        const session = yield* factory.connect(PREPARED);
+        const ready = yield* Effect.forkChild(session.ready);
+        const socket = yield* awaitSocket(sockets);
+        socket.open();
+
+        const req = yield* awaitRequest(socket, 0);
+        socket.serverMessage(
+          encodeJson({
+            _tag: "Chunk",
+            requestId: req.id,
+            values: [
+              {
+                version: 1,
+                type: "snapshot",
+                config: ENCODED_SERVER_CONFIG,
+                configDigest: "slow-disk-digest",
+              },
+            ],
+          }),
+        );
+
+        // Session readiness MUST complete immediately while external disk persistence is still blocked.
+        yield* Fiber.join(ready);
+        expect((yield* session.initialConfig).cwd).toBe(SERVER_CONFIG.cwd);
+        yield* Deferred.await(setStarted);
+        expect(persistedDigests).toEqual([]);
+
+        // Releasing the background persistence fiber completes the durable write.
+        yield* Deferred.succeed(releaseSet, undefined);
+        yield* Effect.yieldNow;
+        expect(persistedDigests).toEqual(["slow-disk-digest"]);
+      }),
+  );
 });

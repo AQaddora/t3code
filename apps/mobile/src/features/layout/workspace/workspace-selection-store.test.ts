@@ -185,6 +185,37 @@ describe("workspace-selection-store", () => {
     expect(mocks.startOpeningEnvironmentThread).toHaveBeenCalledTimes(1);
   });
 
+  it("ignores Expo dev-client bootstrap URLs from native launchURLNow so iPad synchronously reopens the remembered thread", async () => {
+    mocks.nativeLaunchURLNow = () =>
+      "exp+t3code://expo-development-client/?url=http%3A%2F%2F100.1.2.3%3A8081";
+    mocks.bootSnapshot = {
+      preferences: {
+        workspaceSelections: {
+          threads: { environmentId: ENVIRONMENT_ID, threadId: MCP_THREAD_ID },
+        },
+      },
+    };
+
+    expect(launchURLNow()).toBe(
+      `t3code-dev:///threads/${encodeURIComponent(ENVIRONMENT_ID)}/${encodeURIComponent(MCP_THREAD_ID)}`,
+    );
+    expect(await readLaunchLink()).toBeNull();
+  });
+
+  it("keeps real deep links asynchronous so launchURLNow defers to Linking", async () => {
+    mocks.nativeLaunchURLNow = () => "t3code-dev:///threads/env-2/thread-9";
+    mocks.bootSnapshot = {
+      preferences: {
+        workspaceSelections: {
+          threads: { environmentId: ENVIRONMENT_ID, threadId: MCP_THREAD_ID },
+        },
+      },
+    };
+
+    expect(launchURLNow()).toBeUndefined();
+    expect(await readLaunchLink()).toBe("t3code-dev:///threads/env-2/thread-9");
+  });
+
   it("answers the launch URL synchronously once the link and selections are read asynchronously", async () => {
     await readLaunchLink();
     expect(launchURLNow()).toBe(await launchWorkspaceURL());

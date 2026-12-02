@@ -816,9 +816,21 @@ export function HomeScreen(props: HomeScreenProps) {
     props.selectedEnvironmentId,
     props.selectedProjectKey,
   );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- persists the top-20 visible Home rows into the synchronous SQLite boot snapshot once shell caches settle
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- persists the top-20 Home rows into the synchronous SQLite boot snapshot once shell caches settle
   useEffect(() => {
-    if (!props.visible || !shellCachesRead || usingBootFirstScreen || hasSearchQuery) return;
+    if (!shellCachesRead || usingBootFirstScreen || hasSearchQuery) return;
+    // Never clobber persisted rows with an empty snapshot while hidden or while any configured
+    // environment is still connecting/loading its initial shell snapshot.
+    if (
+      threadListV2Items.length === 0 &&
+      (!props.visible ||
+        props.catalogState.isLoadingConnections ||
+        props.catalogState.hasPendingShellSnapshot ||
+        props.catalogState.hasSyncingConnectedEnvironment ||
+        (props.catalogState.hasConnections && !props.catalogState.hasLoadedShellSnapshot))
+    ) {
+      return;
+    }
     const snapshot = captureHomeFirstScreenSnapshot({
       filterKey: activeFilterKey,
       items: threadListV2Items,
@@ -834,6 +846,11 @@ export function HomeScreen(props: HomeScreenProps) {
     activeFilterKey,
     hasSearchQuery,
     projectByKey,
+    props.catalogState.hasConnections,
+    props.catalogState.hasLoadedShellSnapshot,
+    props.catalogState.hasPendingShellSnapshot,
+    props.catalogState.hasSyncingConnectedEnvironment,
+    props.catalogState.isLoadingConnections,
     props.visible,
     settlementEnvironmentIds,
     shellCachesRead,

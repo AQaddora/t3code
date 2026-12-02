@@ -202,6 +202,7 @@ const checkStoredKey = (privateJwk: DpopPrivateJwk): Effect.Effect<void, CloudDp
 interface LoadedKeyPairWithMetadata {
   readonly keyPair: DpopProofKeyPair;
   readonly verified: Effect.Effect<void, CloudDpopError>;
+  readonly isVerified: boolean;
   readonly cachedThumbprint: string | undefined;
   readonly needsMetadataPersist: boolean;
 }
@@ -233,7 +234,7 @@ const loadOrCreateUnverifiedKeyPair = Effect.fn("dpop.loadOrCreateUnverifiedKeyP
         // Still validate canonical 32-byte coordinate lengths in pure JS; skips native EC math.
         yield* Effect.try({
           try: () => {
-            base64UrlToBytes(storedPrivateJwk.d);
+            coordinateBytes(storedPrivateJwk.d);
             uncompressedPublicKeyFromJwk(publicJwk);
           },
           catch: () => invalidStoredKey(),
@@ -241,6 +242,7 @@ const loadOrCreateUnverifiedKeyPair = Effect.fn("dpop.loadOrCreateUnverifiedKeyP
         return {
           keyPair: { privateJwk: storedPrivateJwk, publicJwk },
           verified: Effect.void,
+          isVerified: true,
           cachedThumbprint,
           needsMetadataPersist: cachedThumbprint === undefined,
         };
@@ -253,6 +255,7 @@ const loadOrCreateUnverifiedKeyPair = Effect.fn("dpop.loadOrCreateUnverifiedKeyP
       return {
         keyPair: { privateJwk: storedPrivateJwk, publicJwk },
         verified,
+        isVerified: false,
         cachedThumbprint: undefined,
         needsMetadataPersist: true,
       };
@@ -272,6 +275,7 @@ const loadOrCreateUnverifiedKeyPair = Effect.fn("dpop.loadOrCreateUnverifiedKeyP
     return {
       keyPair: generated,
       verified: Effect.void,
+      isVerified: true,
       cachedThumbprint: undefined,
       needsMetadataPersist: true,
     };
@@ -323,7 +327,7 @@ export interface LoadedDpopProofKey {
  */
 export const loadOrCreateProofKeyWithMetadata = Effect.fn("dpop.loadOrCreateProofKeyWithMetadata")(
   function* (): Effect.fn.Return<LoadedDpopProofKey, CloudDpopError> {
-    const { keyPair, verified, cachedThumbprint, needsMetadataPersist } =
+    const { keyPair, verified, isVerified, cachedThumbprint, needsMetadataPersist } =
       yield* loadOrCreateUnverifiedKeyPair();
     const privateKey = yield* Effect.try({
       try: () => base64UrlToBytes(keyPair.privateJwk.d),
@@ -360,7 +364,7 @@ export const loadOrCreateProofKeyWithMetadata = Effect.fn("dpop.loadOrCreateProo
       cachedThumbprint,
       persistMetadata: (thumbprint: string) => {
         pendingThumbprint = thumbprint;
-        if (verified === Effect.void) {
+        if (isVerified) {
           persistIfVerified(thumbprint);
         }
       },

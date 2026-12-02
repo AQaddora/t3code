@@ -549,41 +549,16 @@ export const make = Effect.gen(function* () {
       "connection.route.count": connectionRoutes(entry).length,
     });
     yield* reportProgress({ stage: "preparing" });
-    const activeRoutes = usableRoutes(entry);
-    const evictsStaleKeepAliveOnPrepare = (route: ConnectionRoute) => {
-      if (activeRoutes.length !== 1) return false;
-      if (routeHttpBaseUrl(route) === null || routeKeepsItsHost(route)) return false;
-      const profile = Option.getOrNull(route.profile);
-      return !(
-        profile?._tag === "BearerConnectionProfile" && profile.authorization === "t3-connect"
-      );
-    };
     // Each socket gets its own scope, so a refused one closes before the ticket retry.
-    const openRoute = Effect.fnUntraced(function* (
-      route: ConnectionRoute,
-      report: ReportProgress,
-      evictStaleKeepAlive = false,
-    ) {
+    const openRoute = Effect.fnUntraced(function* (route: ConnectionRoute, report: ReportProgress) {
       yield* report({ stage: "preparing" });
-      const prepareOnce =
+      const { prepared, skipDescriptor } =
         resolver.prepareConnect !== undefined
-          ? resolver.prepareConnect(routeEntry(entry, route))
-          : resolver
-              .prepare(routeEntry(entry, route))
-              .pipe(Effect.map((value) => ({ prepared: value, skipDescriptor: false })));
-      // Single plain non-loopback http: routes skip checkRoute and must fetch the descriptor
-      // before opening WS; aborting Attempt #1 at 500ms evicts a dead pooled keep-alive socket.
-      const { prepared, skipDescriptor } = evictStaleKeepAlive
-        ? yield* prepareOnce.pipe(
-            Effect.timeoutOption(FIRST_DESCRIPTOR_CHECK_TIMEOUT_MS),
-            Effect.flatMap(
-              Option.match({
-                onNone: () => prepareOnce,
-                onSome: Effect.succeed,
-              }),
-            ),
-          )
-        : yield* prepareOnce;
+          ? yield* resolver.prepareConnect(routeEntry(entry, route))
+          : {
+              prepared: yield* resolver.prepare(routeEntry(entry, route)),
+              skipDescriptor: false as const,
+            };
       yield* report({ stage: "opening", prepared });
       const socketScope = yield* Scope.fork(yield* Scope.Scope);
       const opened = yield* Effect.gen(function* () {
@@ -618,11 +593,7 @@ export const make = Effect.gen(function* () {
       entry,
       (route) => checkRoute(entry, route),
       Effect.fnUntraced(function* (route, report) {
-        let { prepared, opened } = yield* openRoute(
-          route,
-          report,
-          evictsStaleKeepAliveOnPrepare(route),
-        );
+        let { prepared, opened } = yield* openRoute(route, report);
         // A proxy that drops upgrade headers refuses a credential its ticket would carry.
         // The ticket retry also renews a credential the host refused for itself.
         if (

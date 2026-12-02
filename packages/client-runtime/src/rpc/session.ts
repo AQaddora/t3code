@@ -23,7 +23,8 @@ import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import type * as Rpc from "effect/rpc/Rpc";
 import * as RpcClient from "effect/rpc/RpcClient";
@@ -528,15 +529,31 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     const readyEntry = immediateEntry ?? polledAsyncEntry;
     const initialKnownConfigDigest = readyEntry?.digest ?? bootDigest;
 
+    const sessionScope = yield* Scope.Scope;
+    const digestPersistLock = yield* Semaphore.make(1);
+    let digestPersistGeneration = 0;
+
+    // Memory digest updates stay synchronous; disk encoding/SQLite persistence is forked and
+    // serialized so initialConfigDeferred never stalls behind mobile cache encoding.
     const persistCachedDigest = Effect.fnUntraced(function* (
       config: ServerConfig,
       digest: string | undefined,
     ) {
       if (config.environment.environmentId !== connection.environmentId) return;
+      const writeGeneration = ++digestPersistGeneration;
       if (digest === undefined) {
         memoryDigestCache.delete(connection.environmentId);
-        if (externalDigestCache.delete !== undefined) {
-          yield* externalDigestCache.delete(connection.environmentId).pipe(Effect.ignore);
+        const removeExternal = externalDigestCache.delete;
+        if (removeExternal !== undefined) {
+          yield* digestPersistLock
+            .withPermits(1)(
+              Effect.suspend(() =>
+                writeGeneration !== digestPersistGeneration
+                  ? Effect.void
+                  : removeExternal(connection.environmentId),
+              ),
+            )
+            .pipe(Effect.ignore, Effect.forkIn(sessionScope));
         }
         return;
       }
@@ -545,8 +562,17 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         digest,
       };
       memoryDigestCache.set(connection.environmentId, entry);
-      if (externalDigestCache.set !== undefined) {
-        yield* externalDigestCache.set(connection.environmentId, entry).pipe(Effect.ignore);
+      const setExternal = externalDigestCache.set;
+      if (setExternal !== undefined) {
+        yield* digestPersistLock
+          .withPermits(1)(
+            Effect.suspend(() =>
+              writeGeneration !== digestPersistGeneration
+                ? Effect.void
+                : setExternal(connection.environmentId, entry),
+            ),
+          )
+          .pipe(Effect.ignore, Effect.forkIn(sessionScope));
       }
     });
 

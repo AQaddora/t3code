@@ -614,7 +614,7 @@ describe("RemoteEnvironmentAuthorization", () => {
   it.effect("gives up on a silent loopback or LAN address sooner than on a remote one", () =>
     Effect.gen(function* () {
       const silent = () => new Promise<Response>(() => {});
-      const harness = yield* makeHarness({ responses: [silent, silent, silent] });
+      const harness = yield* makeHarness({ responses: Array.from({ length: 6 }, () => silent) });
 
       yield* Effect.gen(function* () {
         const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
@@ -1602,6 +1602,65 @@ describe("RemoteEnvironmentAuthorization", () => {
           dpop: expect.stringContaining("proof:"),
         });
         expect(harness.fetch.calls).toHaveLength(0);
+      }),
+  );
+
+  it.effect(
+    "evicts a hung first direct descriptor read at 500ms without aborting slow non-idempotent ticket requests",
+    () =>
+      Effect.gen(function* () {
+        let firstDescriptorAborted = false;
+        let releaseTicket!: (response: Response) => void;
+        const slowTicket = new Promise<Response>((resolve) => {
+          releaseTicket = resolve;
+        });
+        const harness = yield* makeHarness({
+          responses: [
+            (init) =>
+              new Promise<Response>((_resolve, reject) => {
+                init.signal?.addEventListener("abort", () => {
+                  firstDescriptorAborted = true;
+                  reject(new DOMException("Aborted", "AbortError"));
+                });
+              }),
+            Response.json(DESCRIPTOR),
+            () => slowTicket,
+          ],
+        });
+
+        const authorizedFiber = yield* Effect.gen(function* () {
+          const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+          return yield* remote.authorizeBearer({
+            expectedEnvironmentId: ENVIRONMENT_ID,
+            httpBaseUrl: "http://100.117.251.64:3773",
+            wsBaseUrl: "ws://100.117.251.64:3773",
+            bearerToken: "bearer-token",
+            connectionMethod: "direct",
+            ticket: true,
+          });
+        }).pipe(Effect.provide(harness.layer), Effect.forkChild);
+
+        yield* TestClock.adjust("499 millis");
+        expect(firstDescriptorAborted).toBe(false);
+        expect(harness.fetch.calls).toHaveLength(1);
+
+        // At 500ms Attempt #1 descriptor aborts (evicting dead keep-alive); Attempt #2 succeeds and starts ticket request.
+        yield* TestClock.adjust("1 millis");
+        expect(firstDescriptorAborted).toBe(true);
+        expect(harness.fetch.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+          "/.well-known/t3/environment",
+          "/.well-known/t3/environment",
+          "/api/auth/websocket-ticket/rpc",
+        ]);
+
+        // Slow non-idempotent ws-ticket request MUST NOT be aborted at 500ms.
+        yield* TestClock.adjust("800 millis");
+        expect(authorizedFiber.pollUnsafe()).toBeUndefined();
+        expect(harness.fetch.calls).toHaveLength(3);
+
+        releaseTicket(websocketTicket("slow-but-valid-ticket"));
+        const authorized = yield* Fiber.join(authorizedFiber);
+        expect(authorized.socketUrl).toContain("wsTicket=slow-but-valid-ticket");
       }),
   );
 });

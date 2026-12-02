@@ -131,7 +131,7 @@ const DISABLED_SPAN_LINKS: ReadonlyArray<Tracer.SpanLink> = Object.freeze([]);
 
 // Shared ended no-op span for disabled tracing so `Effect.fn` skips per-span allocation
 // and `DisablePropagation` prevents it from suppressing nested local spans.
-const DISABLED_SPAN: Tracer.Span = Object.freeze({
+export const DISABLED_SPAN: Tracer.Span = Object.freeze({
   _tag: "Span",
   name: "noop",
   spanId: "0000000000000000",

@@ -6,8 +6,10 @@ import { AppState, Dimensions, Platform } from "react-native";
 
 import { environmentCatalog } from "../../../connection/catalog";
 import { refreshActiveLaunchHint } from "../../../connection/launch-hint";
+import { shouldHandleAppLink } from "../../../lib/appLinking";
 import { deriveLayout, windowHasColumnsBeforeMetrics } from "../../../lib/layout";
 import { rootStackState, type RootStackNavigation } from "../../../lib/root-stack-reset";
+import { hasCloudPublicConfig } from "../../cloud/publicConfig";
 import {
   NATIVE_METRICS_TIMEOUT_MS,
   nativeWorkspaceColumnsSupportedFor,
@@ -66,6 +68,11 @@ function launchColumnsKnown(): boolean {
   return windowColumnsBeforeMetrics() !== undefined;
 }
 
+function normalizeLaunchLink(url: string | null): string | null {
+  if (url === null) return null;
+  return shouldHandleAppLink(url, hasCloudPublicConfig()) ? url : null;
+}
+
 function readNativeLaunchURLSync(): { readonly url: string | null } | null {
   try {
     const nativeControls = requireOptionalNativeModule<{
@@ -73,7 +80,7 @@ function readNativeLaunchURLSync(): { readonly url: string | null } | null {
     }>("T3NativeControls");
     const result = nativeControls?.launchURLNow?.();
     if (result === null || typeof result === "string") {
-      return { url: result };
+      return { url: normalizeLaunchLink(result) };
     }
   } catch {
     // Fall back to Linking.getInitialURL().
@@ -255,7 +262,9 @@ export function readLaunchLink(): Promise<string | null> {
       launchLinkRead = nativeSync;
       launchLink = Promise.resolve(nativeSync.url);
     } else {
-      launchLink = Linking.getInitialURL().catch(() => null);
+      launchLink = Linking.getInitialURL()
+        .then(normalizeLaunchLink)
+        .catch(() => null);
       void launchLink.then((url) => {
         launchLinkRead = { url };
       });

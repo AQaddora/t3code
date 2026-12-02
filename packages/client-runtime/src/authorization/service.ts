@@ -177,6 +177,9 @@ const DPOP_AUTHORIZATION_TIMEOUT_MS = 30_000;
 const CHECKED_DESCRIPTOR_TTL_NANOS = 5_000_000_000n;
 // A loopback or LAN host answers well inside this, so a dead one frees its attempt sooner.
 const NEARBY_DESCRIPTOR_TIMEOUT_MS = 3_000;
+const DEFAULT_DIRECT_DESCRIPTOR_TIMEOUT_MS = 10_000;
+// Evicts a half-open OS keep-alive socket on foreground resume without aborting non-idempotent RPCs.
+const FIRST_DIRECT_DESCRIPTOR_TIMEOUT_MS = 500;
 
 /** A token with the descriptor its mint read. A cached token has none. */
 interface IssuedDpopToken {
@@ -216,10 +219,27 @@ const fetchDescriptor = Effect.fn("clientRuntime.connection.remote.fetchDescript
   connectionMethod: ClientConnectionMethod,
   timeoutMs?: number,
 ) {
-  return yield* fetchRemoteEnvironmentDescriptor({
-    httpBaseUrl,
-    ...(timeoutMs === undefined ? {} : { timeoutMs }),
-  }).pipe(Effect.mapError((error) => mapRemoteEnvironmentError(error, connectionMethod)));
+  const totalTimeoutMs = timeoutMs ?? DEFAULT_DIRECT_DESCRIPTOR_TIMEOUT_MS;
+  const descriptor =
+    totalTimeoutMs > FIRST_DIRECT_DESCRIPTOR_TIMEOUT_MS
+      ? yield* fetchRemoteEnvironmentDescriptor({
+          httpBaseUrl,
+          timeoutMs: FIRST_DIRECT_DESCRIPTOR_TIMEOUT_MS,
+        }).pipe(
+          Effect.catchTags({
+            RemoteEnvironmentAuthTimeoutError: () =>
+              fetchRemoteEnvironmentDescriptor({
+                httpBaseUrl,
+                timeoutMs: totalTimeoutMs - FIRST_DIRECT_DESCRIPTOR_TIMEOUT_MS,
+              }),
+          }),
+          Effect.mapError((error) => mapRemoteEnvironmentError(error, connectionMethod)),
+        )
+      : yield* fetchRemoteEnvironmentDescriptor({
+          httpBaseUrl,
+          timeoutMs: totalTimeoutMs,
+        }).pipe(Effect.mapError((error) => mapRemoteEnvironmentError(error, connectionMethod)));
+  return descriptor;
 });
 
 const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(function* (

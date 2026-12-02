@@ -8,7 +8,7 @@ import * as Tracer from "effect/Tracer";
 import { HttpClient } from "effect/http";
 
 import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
-import { RelayClientTracer } from "@t3tools/shared/relayTracing";
+import { DISABLED_SPAN, RelayClientTracer } from "@t3tools/shared/relayTracing";
 
 import { markPerfProbe } from "../connection/app-state-wakeups";
 import * as Dpop from "../features/cloud/dpop";
@@ -71,7 +71,7 @@ const layerDeferredTracing: Layer.Layer<never, never, HttpClient.HttpClient> = L
 
     return Option.some(
       Tracer.make({
-        span: (options) => (activeTracer ?? Tracer.nativeTracer).span(options),
+        span: (options) => (activeTracer ? activeTracer.span(options) : DISABLED_SPAN),
       }),
     );
   }),

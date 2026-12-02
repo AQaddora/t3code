@@ -191,21 +191,68 @@ function mergeBoundedThreadSequences(
   return Object.fromEntries(entries.slice(-MAX_BOOT_THREAD_SEQUENCES));
 }
 
+function clearBootThreadCursor(environmentId: EnvironmentId, threadId: ThreadId): void {
+  const existingCursor = readBootSnapshotSync()?.syncCursors?.[environmentId];
+  if (existingCursor === undefined) return;
+  const hasThreadInMap =
+    existingCursor.threadSequences !== undefined && threadId in existingCursor.threadSequences;
+  const isActive = existingCursor.activeThreadId === threadId;
+  if (!hasThreadInMap && !isActive) return;
+  const nextThreadSequences =
+    existingCursor.threadSequences === undefined
+      ? undefined
+      : Object.fromEntries(
+          Object.entries(existingCursor.threadSequences).filter(([id]) => id !== threadId),
+        );
+  const {
+    activeThreadId: _activeThreadId,
+    threadSequence: _threadSequence,
+    threadSequences: _threadSequences,
+    ...rest
+  } = existingCursor;
+  updateBootSnapshot({
+    syncCursors: {
+      [environmentId]: {
+        ...rest,
+        ...(!isActive && existingCursor.activeThreadId !== undefined
+          ? { activeThreadId: existingCursor.activeThreadId }
+          : {}),
+        ...(!isActive && existingCursor.threadSequence !== undefined
+          ? { threadSequence: existingCursor.threadSequence }
+          : {}),
+        ...(nextThreadSequences !== undefined && Object.keys(nextThreadSequences).length > 0
+          ? { threadSequences: nextThreadSequences }
+          : {}),
+      },
+    },
+  });
+  refreshLaunchHintForEnvironment(environmentId);
+}
+
 function makeStoredServerConfigEncoder() {
-  const encodedProviders = new WeakMap<ServerProviders[number], EncodedProviders>();
+  const encodedProviders = new WeakMap<ServerProviders[number], EncodedProviders[number]>();
   const encodeProviders = Effect.fnUntraced(function* (providersList: ServerProviders) {
-    const providers: Array<EncodedProviders[number]> = [];
-    // Config projections preserve unchanged provider references; yield between misses while scrolling.
-    for (const provider of providersList) {
-      let encoded = encodedProviders.get(provider);
+    const providers = new Array<EncodedProviders[number]>(providersList.length);
+    const uncached: Array<{ readonly index: number; readonly provider: ServerProviders[number] }> =
+      [];
+    for (let index = 0; index < providersList.length; index += 1) {
+      const provider = providersList[index]!;
+      const encoded = encodedProviders.get(provider);
       if (encoded === undefined) {
-        yield* yieldToScrollIdle;
-        encoded = yield* encodeProvider([provider]);
-        encodedProviders.set(provider, encoded);
+        uncached.push({ index, provider });
+      } else {
+        providers[index] = encoded;
       }
-      providers.push(...encoded);
     }
-    yield* yieldToScrollIdle;
+    if (uncached.length > 0) {
+      yield* yieldToScrollIdle;
+      const batch = yield* encodeProvider(uncached.map((entry) => entry.provider));
+      for (let i = 0; i < uncached.length; i += 1) {
+        const encoded = batch[i]!;
+        encodedProviders.set(uncached[i]!.provider, encoded);
+        providers[uncached[i]!.index] = encoded;
+      }
+    }
     return providers;
   });
   return {
@@ -321,16 +368,6 @@ const makeInternal = Effect.fn("MobileEnvironmentCacheStore.make")(function* () 
       entry: CachedServerConfigEntry,
     ) {
       memoryServerConfigDigests.set(environmentId, entry);
-      const existingCursor = readBootSnapshotSync()?.syncCursors?.[environmentId];
-      updateBootSnapshot({
-        syncCursors: {
-          [environmentId]: {
-            ...existingCursor,
-            knownConfigDigest: entry.digest,
-          },
-        },
-      });
-      refreshLaunchHintForEnvironment(environmentId);
       yield* waitUntilScrollIdle;
       const payload = yield* serverConfigEncoder
         .encodeDigest({
@@ -342,7 +379,7 @@ const makeInternal = Effect.fn("MobileEnvironmentCacheStore.make")(function* () 
         .pipe(Effect.orElseSucceed(() => undefined));
       if (payload === undefined) return;
       yield* waitUntilScrollIdle;
-      yield* database
+      const saved = yield* database
         .saveCache(
           environmentId,
           "server-config",
@@ -350,7 +387,25 @@ const makeInternal = Effect.fn("MobileEnvironmentCacheStore.make")(function* () 
           SERVER_CONFIG_DIGEST_CACHE_SCHEMA_VERSION,
           payload,
         )
-        .pipe(Effect.ignore);
+        .pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        );
+      if (!saved || memoryServerConfigDigests.get(environmentId)?.digest !== entry.digest) {
+        return;
+      }
+      // Publish knownConfigDigest only after SQLite durably stores the matching payload so a
+      // crash before save never leaves a boot cursor that misses SQLite on the next cold start.
+      const existingCursor = readBootSnapshotSync()?.syncCursors?.[environmentId];
+      updateBootSnapshot({
+        syncCursors: {
+          [environmentId]: {
+            ...existingCursor,
+            knownConfigDigest: entry.digest,
+          },
+        },
+      });
+      refreshLaunchHintForEnvironment(environmentId);
     }),
     delete: Effect.fn("MobileServerConfigDigestCache.delete")(function* (
       environmentId: EnvironmentId,
@@ -472,6 +527,10 @@ const makeInternal = Effect.fn("MobileEnvironmentCacheStore.make")(function* () 
             encoded,
           ),
       }).pipe(Effect.mapError(mapDatabaseError("save-thread")));
+      if (Option.isNone(payload)) {
+        clearBootThreadCursor(environmentId, threadId);
+        return;
+      }
       const existingCursor = readBootSnapshotSync()?.syncCursors?.[environmentId];
       updateBootSnapshot({
         syncCursors: {
@@ -491,6 +550,7 @@ const makeInternal = Effect.fn("MobileEnvironmentCacheStore.make")(function* () 
     }),
     removeThread: Effect.fn("MobileEnvironmentCache.removeThread")((environmentId, threadId) => {
       threadWriteOrder.removeThread(environmentId, threadId);
+      clearBootThreadCursor(environmentId, threadId);
       return database
         .removeCache(environmentId, "thread", threadId)
         .pipe(Effect.mapError(mapDatabaseError("remove-thread")));
