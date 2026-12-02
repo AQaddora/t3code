@@ -157,6 +157,13 @@ let cachedCatalogKey: unknown = null;
 let cachedCatalogVal: unknown = null;
 let cachedCatalogReady = false;
 const enabledEnvIds = new Set<string>();
+let cachedNodeMapSize = -1;
+const cachedSyncNodes: Array<{
+  readonly kind: "presentation" | "shell-state" | "shell-status" | "thread";
+  readonly id: string;
+  readonly node: { readonly _value?: unknown };
+}> = [];
+const seenShellStateEnvs = new Set<string>();
 
 function updateCatalogCache(val: unknown) {
   if (val === cachedCatalogVal) return;
@@ -180,6 +187,52 @@ function updateCatalogCache(val: unknown) {
   }
 }
 
+function rebuildSyncNodeIndex(nodes: ReadonlyMap<unknown, unknown>) {
+  cachedSyncNodes.length = 0;
+  cachedCatalogKey = null;
+  for (const [key, rawNode] of nodes) {
+    const label = atomLabel(key);
+    if (!label || !rawNode || typeof rawNode !== "object") continue;
+    const node = rawNode as { readonly _value?: unknown };
+    if (label === "environment-catalog-value") {
+      cachedCatalogKey = key;
+      updateCatalogCache(node._value);
+      continue;
+    }
+    if (label.startsWith("environment-presentation:")) {
+      cachedSyncNodes.push({
+        kind: "presentation",
+        id: label.slice("environment-presentation:".length),
+        node,
+      });
+      continue;
+    }
+    if (label.startsWith("environment-shell-state-value:")) {
+      cachedSyncNodes.push({
+        kind: "shell-state",
+        id: label.slice("environment-shell-state-value:".length),
+        node,
+      });
+      continue;
+    }
+    if (label.startsWith("environment-shell-status:")) {
+      cachedSyncNodes.push({
+        kind: "shell-status",
+        id: label.slice("environment-shell-status:".length),
+        node,
+      });
+      continue;
+    }
+    if (label.startsWith("environment-thread-state:")) {
+      const rest = label.slice("environment-thread-state:".length);
+      const sep = rest.indexOf("\u0000");
+      const threadId = sep >= 0 ? rest.slice(sep + 1) : rest;
+      if (threadId) cachedSyncNodes.push({ kind: "thread", id: threadId, node });
+    }
+  }
+  cachedNodeMapSize = nodes.size;
+}
+
 /**
  * Observes already-mounted sync atoms directly from the registry's node map so sampling never
  * calls `require()` on app modules or mounts atoms the app has not yet touched.
@@ -188,68 +241,59 @@ function sampleSync() {
   requestAnimationFrame(sampleSync);
   if (observedRegistry === null) return;
   const nodes = observedRegistry.getNodes();
-  if (cachedCatalogKey !== null) {
+  if (nodes.size !== cachedNodeMapSize) {
+    rebuildSyncNodeIndex(nodes);
+  } else if (cachedCatalogKey !== null) {
     const cachedNode = nodes.get(cachedCatalogKey) as { readonly _value?: unknown } | undefined;
     if (cachedNode !== undefined) updateCatalogCache(cachedNode._value);
-    else cachedCatalogKey = null;
+    else rebuildSyncNodeIndex(nodes);
   }
-  for (const [key, rawNode] of nodes) {
-    const label = atomLabel(key);
-    if (!label) continue;
-    const val = (rawNode as { readonly _value?: unknown } | undefined)?._value;
-    if (label === "environment-catalog-value") {
-      cachedCatalogKey = key;
-      updateCatalogCache(val);
-      continue;
-    }
-    if (label.startsWith("environment-presentation:")) {
-      const envId = label.slice("environment-presentation:".length);
-      if (cachedCatalogReady && !enabledEnvIds.has(envId)) continue;
+  seenShellStateEnvs.clear();
+  for (let i = 0; i < cachedSyncNodes.length; i++) {
+    const entry = cachedSyncNodes[i]!;
+    const val = entry.node._value;
+    if (entry.kind === "presentation") {
+      if (cachedCatalogReady && !enabledEnvIds.has(entry.id)) continue;
       const phase = (
         val as { readonly connection?: { readonly phase?: string } } | null | undefined
       )?.connection?.phase;
-      markChange(`connection:${envId}`, phase ?? "none");
+      markChange(`connection:${entry.id}`, phase ?? "none");
       continue;
     }
-    if (label.startsWith("environment-shell-state-value:")) {
-      const envId = label.slice("environment-shell-state-value:".length);
-      if (cachedCatalogReady && !enabledEnvIds.has(envId)) continue;
+    if (entry.kind === "shell-state") {
+      if (cachedCatalogReady && !enabledEnvIds.has(entry.id)) continue;
       const status = (val as { readonly status?: unknown } | null | undefined)?.status;
-      if (typeof status === "string") markChange(`shell:${envId}`, status);
-      continue;
-    }
-    if (label.startsWith("environment-shell-status:")) {
-      const envId = label.slice("environment-shell-status:".length);
-      if (cachedCatalogReady && !enabledEnvIds.has(envId)) continue;
-      if (!lastSync.has(`shell:${envId}`) && typeof val === "string") {
-        markChange(`shell:${envId}`, val);
+      if (typeof status === "string") {
+        seenShellStateEnvs.add(entry.id);
+        markChange(`shell:${entry.id}`, status);
       }
       continue;
     }
-    if (label.startsWith("environment-thread-state:")) {
-      const rest = label.slice("environment-thread-state:".length);
-      const sep = rest.indexOf("\u0000");
-      const threadId = sep >= 0 ? rest.slice(sep + 1) : rest;
-      if (!threadId) continue;
-      const thread = (
-        val as
-          | {
-              readonly value?: {
-                readonly status?: string;
-                readonly data?: {
-                  readonly value?: { readonly messages?: ReadonlyArray<unknown> };
-                };
-              };
-            }
-          | null
-          | undefined
-      )?.value;
-      if (!thread) continue;
-      markChange(
-        `thread:${threadId}`,
-        `${thread.status ?? "none"}:${thread.data?.value?.messages?.length ?? 0}`,
-      );
+    if (entry.kind === "shell-status") {
+      if (cachedCatalogReady && !enabledEnvIds.has(entry.id)) continue;
+      if (!seenShellStateEnvs.has(entry.id) && typeof val === "string") {
+        markChange(`shell:${entry.id}`, val);
+      }
+      continue;
     }
+    const thread = (
+      val as
+        | {
+            readonly value?: {
+              readonly status?: string;
+              readonly data?: {
+                readonly value?: { readonly messages?: ReadonlyArray<unknown> };
+              };
+            };
+          }
+        | null
+        | undefined
+    )?.value;
+    if (!thread) continue;
+    markChange(
+      `thread:${entry.id}`,
+      `${thread.status ?? "none"}:${thread.data?.value?.messages?.length ?? 0}`,
+    );
   }
 }
 

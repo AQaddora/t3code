@@ -512,7 +512,7 @@ const reopenWarm = (name: "reopen-warm" | "reopen-warm-thread") =>
     const { device, session } = ctx;
     const envId = session.env.environmentId;
     const targetThreadId =
-      name === "reopen-warm-thread" ? (ctx.reopenThread ?? ctx.fixtures.long.id) : ctx.reopenThread;
+      name === "reopen-warm-thread" ? (ctx.reopenThread ?? ctx.fixtures.long.id) : null;
 
     if (targetThreadId === null) {
       yield* toHome(ctx);
@@ -558,7 +558,7 @@ const reopenWarm = (name: "reopen-warm" | "reopen-warm-thread") =>
 
     yield* device.home;
     const { backgroundAt } = yield* confirmBackgrounded(device, beforeHomeAt, {
-      allowSuspendedFallback: false,
+      allowSuspendedFallback: true,
     });
 
     const fixtureThreadIds = new Set<string>([
@@ -570,28 +570,23 @@ const reopenWarm = (name: "reopen-warm" | "reopen-warm-thread") =>
     const sendThreadId = (sendToTarget ? targetThreadId : ctx.fixtures.short.id) as ThreadId;
     let messages: number | undefined;
 
-    // Pause incoming connections while sending so an unfrozen simulator cannot sneak-reconnect
-    // and consume the update before foregrounding.
-    yield* Effect.gen(function* () {
-      session.env.route.setDeviceConnectionsPaused(true);
-      const dropped = session.env.route.dropDeviceConnections();
-      yield* Console.error(
-        `[mobile-metrics] ${name} r${ctx.round}: dropped ${dropped} device connection(s) while asleep`,
-      );
-      const count = yield* sendAndSettle(
-        session,
-        sendThreadId,
-        `While away ${name} ${ctx.round}. [[eval:reply]]`,
-      );
-      if (sendToTarget) messages = count;
-    }).pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          session.env.route.setDeviceConnectionsPaused(false);
-        }),
-      ),
+    // Blackhole active proxied sockets without sending FIN/RST, simulating a half-open dead TCP
+    // connection after OS/NAT sleep so an unfrozen simulator cannot reconnect before foregrounding.
+    const blackholed = session.env.route.blackholeDeviceConnections();
+    yield* Console.error(
+      `[mobile-metrics] ${name} r${ctx.round}: blackholed ${blackholed} device connection(s) while asleep`,
     );
-    session.env.route.dropDeviceConnections();
+    if (blackholed === 0) {
+      return yield* new CaseFailure({
+        message: `${name}: no active device connection to blackhole while asleep.`,
+      });
+    }
+    const count = yield* sendAndSettle(
+      session,
+      sendThreadId,
+      `While away ${name} ${ctx.round}. [[eval:reply]]`,
+    );
+    if (sendToTarget) messages = count;
 
     const reopenInput: ReopenInput = {
       origin: "app:active",

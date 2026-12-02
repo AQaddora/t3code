@@ -320,8 +320,9 @@ export function reopenOf(
   };
 }
 
+// nativePreJsMs reflects Tailscale .hbc download jitter rather than JS/app work, so keep it in
+// JSON and summary tables without letting it fail A/B regression gating.
 const REOPEN_NUMERIC = [
-  "nativePreJsMs",
   "splashMs",
   "homeRowsCommittedMs",
   "homeRowsMs",
@@ -477,7 +478,7 @@ export function summaryTable(metrics: MobileMetrics) {
     );
     for (const name of new Set(reopens.map((entry) => entry.case))) {
       const rows = reopens.filter((entry) => entry.case === name);
-      const pick = (field: (typeof REOPEN_NUMERIC)[number]) =>
+      const pick = (field: (typeof REOPEN_NUMERIC)[number] | "nativePreJsMs") =>
         present(rows.map((entry) => entry[field] ?? null));
       lines.push(
         `| ${name} | ${rows.length} | ${cell(median(pick("nativePreJsMs")))} | ${cell(median(pick("splashMs")))} | ${cell(median(pick("homeRowsMs")))} | ${cell(median(pick("contentMs")))} | ${cell(median(pick("connectedMs")))} | ${cell(median(pick("shellMs")))} | ${cell(median(pick("freshMs")))} | ${cell(percentile(pick("freshMs"), 90))} |`,

@@ -33,6 +33,8 @@ export interface ProxyHandle {
   readonly port: number;
   /** Destroys all active proxied TCP sockets and returns how many client sockets were dropped. */
   readonly dropConnections: () => number;
+  /** Silently stalls active proxied sockets without sending FIN/RST (half-open sleep drop). */
+  readonly blackholeConnections: () => number;
   /** When paused, new incoming connections are immediately destroyed without reaching upstream. */
   readonly setPaused: (paused: boolean) => void;
 }
@@ -80,6 +82,7 @@ function pipeDelayed(input: {
     }
     const now = performance.now();
     while (head < queue.length && queue[head]!.dueAt <= now) {
+      if (closed || to.destroyed) break;
       const item = queue[head++]!;
       if (item.kind === "data") {
         if (to.writable) to.write(item.chunk);
@@ -154,6 +157,7 @@ export const latencyProxy = Effect.fn("route.latencyProxy")(function* (
       const clientSockets = new Set<NodeNet.Socket>();
       const allSockets = new Set<NodeNet.Socket>();
       const cleanups = new Set<() => void>();
+      const blackholeHandlers = new Set<() => void>();
       let paused = false;
 
       const track = (socket: NodeNet.Socket, isClient: boolean) => {
@@ -180,16 +184,33 @@ export const latencyProxy = Effect.fn("route.latencyProxy")(function* (
         });
         track(client, true);
         track(upstream, false);
+        let blackholed = false;
 
         if (latencyMs <= 0) {
           client.pipe(upstream);
           upstream.pipe(client);
-          client.on("error", () => {
+          const destroyUpstream = () => {
             if (!upstream.destroyed) upstream.destroy();
-          });
-          upstream.on("error", () => {
-            if (!client.destroyed) client.destroy();
-          });
+          };
+          const destroyClient = () => {
+            if (!blackholed && !client.destroyed) client.destroy();
+          };
+          client.on("error", destroyUpstream);
+          client.on("close", destroyUpstream);
+          upstream.on("error", destroyClient);
+          upstream.on("close", destroyClient);
+          const blackhole = () => {
+            blackholeHandlers.delete(blackhole);
+            if (blackholed || client.destroyed) return;
+            blackholed = true;
+            clientSockets.delete(client);
+            client.unpipe(upstream);
+            upstream.unpipe(client);
+            client.resume();
+            if (!upstream.destroyed) upstream.destroy();
+          };
+          blackholeHandlers.add(blackhole);
+          client.once("close", () => blackholeHandlers.delete(blackhole));
           return;
         }
 
@@ -216,15 +237,37 @@ export const latencyProxy = Effect.fn("route.latencyProxy")(function* (
         });
         cleanups.add(cancelClientToUpstream);
         cleanups.add(cancelUpstreamToClient);
+        const blackhole = () => {
+          blackholeHandlers.delete(blackhole);
+          if (blackholed || client.destroyed) return;
+          blackholed = true;
+          clientSockets.delete(client);
+          cancelClientToUpstream();
+          cancelUpstreamToClient();
+          client.removeAllListeners("data");
+          client.removeAllListeners("end");
+          client.resume();
+          if (!upstream.destroyed) upstream.destroy();
+        };
+        blackholeHandlers.add(blackhole);
+        client.once("close", () => blackholeHandlers.delete(blackhole));
       });
 
       const dropConnections = () => {
         const droppedClients = clientSockets.size;
+        blackholeHandlers.clear();
         const activeCleanups = [...cleanups];
         cleanups.clear();
         for (const cancel of activeCleanups) cancel();
-        for (const socket of allSockets) socket.destroy();
+        for (const socket of [...allSockets]) socket.destroy();
         return droppedClients;
+      };
+
+      const blackholeConnections = () => {
+        const active = [...blackholeHandlers];
+        blackholeHandlers.clear();
+        for (const fn of active) fn();
+        return active.length;
       };
 
       const setPaused = (next: boolean) => {
@@ -238,7 +281,7 @@ export const latencyProxy = Effect.fn("route.latencyProxy")(function* (
         resume(
           Effect.succeed({
             server,
-            handle: { port, dropConnections, setPaused },
+            handle: { port, dropConnections, blackholeConnections, setPaused },
           }),
         ),
       );
@@ -392,6 +435,7 @@ export const tlsProxy = Effect.fn("route.tlsProxy")(function* (
     >((resume) => {
       const clientSockets = new Set<{ readonly destroy: () => unknown }>();
       const allSockets = new Set<{ readonly destroy: () => unknown }>();
+      const blackholeHandlers = new Set<() => void>();
       let paused = false;
 
       const track = (
@@ -468,27 +512,48 @@ export const tlsProxy = Effect.fn("route.tlsProxy")(function* (
         lines.push("X-Forwarded-Proto: https", "", "");
         upstream.write(lines.join("\r\n"));
         if (head.length > 0) upstream.write(head);
+        let blackholed = false;
         upstream.pipe(client);
         client.pipe(upstream);
         upstream.on("error", () => {
-          if (!client.destroyed) client.destroy();
+          if (!blackholed && !client.destroyed) client.destroy();
         });
         client.on("error", () => {
           if (!upstream.destroyed) upstream.destroy();
         });
         upstream.on("close", () => {
-          if (!client.destroyed) client.destroy();
+          if (!blackholed && !client.destroyed) client.destroy();
         });
         client.on("close", () => {
           if (!upstream.destroyed) upstream.destroy();
         });
+        const blackhole = () => {
+          blackholeHandlers.delete(blackhole);
+          if (blackholed || client.destroyed) return;
+          blackholed = true;
+          clientSockets.delete(client);
+          client.unpipe(upstream);
+          upstream.unpipe(client);
+          client.resume();
+          if (!upstream.destroyed) upstream.destroy();
+        };
+        blackholeHandlers.add(blackhole);
+        client.once("close", () => blackholeHandlers.delete(blackhole));
       });
 
       const dropConnections = () => {
         const droppedClients = clientSockets.size;
+        blackholeHandlers.clear();
         agent.destroy();
-        for (const socket of allSockets) socket.destroy();
+        for (const socket of [...allSockets]) socket.destroy();
         return droppedClients;
+      };
+
+      const blackholeConnections = () => {
+        const active = [...blackholeHandlers];
+        blackholeHandlers.clear();
+        for (const fn of active) fn();
+        return active.length;
       };
 
       const setPaused = (next: boolean) => {
@@ -503,7 +568,7 @@ export const tlsProxy = Effect.fn("route.tlsProxy")(function* (
           Effect.succeed({
             server,
             agent,
-            handle: { port, dropConnections, setPaused },
+            handle: { port, dropConnections, blackholeConnections, setPaused },
           }),
         ),
       );
@@ -530,6 +595,8 @@ export interface DeviceRoute {
   readonly port: number;
   /** Destroys all active proxied device TCP sockets without stopping the server. */
   readonly dropDeviceConnections: () => number;
+  /** Silently stalls active proxied sockets without sending FIN/RST (half-open sleep drop). */
+  readonly blackholeDeviceConnections: () => number;
   /** Rejects new proxied device connections while paused (e.g. simulating OS background sleep). */
   readonly setDeviceConnectionsPaused: (paused: boolean) => void;
 }
@@ -569,6 +636,7 @@ export const deviceRoute = Effect.fn("route.device")(function* (
       if (tcp && tls) tls.dropConnections();
       return outerDropped;
     },
+    blackholeDeviceConnections: () => outer.blackholeConnections(),
     setDeviceConnectionsPaused: (paused: boolean) => {
       outer.setPaused(paused);
     },
