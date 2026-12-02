@@ -153,6 +153,8 @@ describe("gt-i18n, @generaltranslation/format, gt-react-native, react-core, and 
         },
       });
       const { initializeGT } = await import(new URL("./setup/initializeGT.js", gtEntry));
+      const gtReq = createRequire(require.resolve("gt-react-native/package.json"));
+      const { getReactI18nCache } = gtReq("@generaltranslation/react-core/pure");
       const { NativeConditionStore } = await import(new URL("./condition-store/NativeConditionStore.js", gtEntry));
       const { getSyncTranslations, loadTranslations } = await import(new URL("./provider/loadTranslations.js", gtEntry));
       const rn = await import(rnMock);
@@ -160,9 +162,20 @@ describe("gt-i18n, @generaltranslation/format, gt-react-native, react-core, and 
 
       initializeGT({
         defaultLocale: "en",
-        locales: ["en", "es"],
+        locales: ["en", "es", "fr"],
         loadTranslations: async (locale) => (locale === "es" ? { h1: "Hola" } : {}),
       });
+      const cache = getReactI18nCache();
+      const origLoad = cache.loadTranslations.bind(cache);
+      cache.loadTranslations = (locale) => {
+        if (locale === "fr") {
+          const fulfilled = Promise.resolve({ h1: "Bonjour" });
+          fulfilled.status = "fulfilled";
+          fulfilled.value = { h1: "Bonjour" };
+          return fulfilled;
+        }
+        return origLoad(locale);
+      };
 
       const store = new NativeConditionStore({ locale: "en", region: "US", enableI18n: true });
       const callsAfterInit = rn.getCalls;
@@ -176,6 +189,8 @@ describe("gt-i18n, @generaltranslation/format, gt-react-native, react-core, and 
 
       const syncEn = getSyncTranslations("en");
       const enPromise = loadTranslations("en");
+      const frPromise = loadTranslations("fr");
+      const syncFrAfter = getSyncTranslations("fr");
       const syncEsBefore = getSyncTranslations("es");
       const esResolved = await loadTranslations("es");
       const syncEsAfter = getSyncTranslations("es");
@@ -189,6 +204,9 @@ describe("gt-i18n, @generaltranslation/format, gt-react-native, react-core, and 
         syncEn,
         enStatus: enPromise.status,
         enValue: enPromise.value,
+        frStatus: frPromise.status,
+        frValue: frPromise.value,
+        syncFrAfter,
         syncEsBefore: syncEsBefore === undefined,
         esResolved,
         syncEsAfter,
@@ -204,6 +222,9 @@ describe("gt-i18n, @generaltranslation/format, gt-react-native, react-core, and 
       syncEn: {},
       enStatus: "fulfilled",
       enValue: {},
+      frStatus: "fulfilled",
+      frValue: { h1: "Bonjour" },
+      syncFrAfter: { h1: "Bonjour" },
       syncEsBefore: true,
       esResolved: { h1: "Hola" },
       syncEsAfter: { h1: "Hola" },

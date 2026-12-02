@@ -112,7 +112,7 @@ index 7f3b5ac7ef0e1f23720510515515cd4e479de1c3..0b2afc4e76a81874f9a8bb6c40455aa3
  	const i18nCache = (0, _generaltranslation_react_core_pure.getReactI18nCache)();
  	let i18nCacheTranslationPromises = translationPromises.get(i18nCache);
  	if (i18nCacheTranslationPromises == null) {
-@@ -12,16 +32,27 @@ function loadTranslations(locale) {
+@@ -12,16 +32,29 @@ function loadTranslations(locale) {
  	}
  	let promise = i18nCacheTranslationPromises.get(locale);
  	if (promise == null) {
@@ -124,6 +124,8 @@ index 7f3b5ac7ef0e1f23720510515515cd4e479de1c3..0b2afc4e76a81874f9a8bb6c40455aa3
 +		const raw = i18nCache.loadTranslations(locale);
 +		if (raw != null && typeof raw.then !== "function") {
 +			promise = makeFulfilledPromise(raw);
++		} else if (raw != null && raw.status === "fulfilled" && raw.value !== void 0) {
++			promise = raw;
 +		} else {
 +			const pending = raw.then((value) => {
 +				pending.status = "fulfilled";
@@ -269,7 +271,7 @@ index a7fde2ca9184d83f244b5a88381457d833eca3bf..b142ae1a61fb51340f5ce7aae8f54007
  	const i18nCache = getReactI18nCache();
  	let i18nCacheTranslationPromises = translationPromises.get(i18nCache);
  	if (i18nCacheTranslationPromises == null) {
-@@ -10,16 +30,26 @@ function loadTranslations(locale) {
+@@ -10,16 +30,28 @@ function loadTranslations(locale) {
  	}
  	let promise = i18nCacheTranslationPromises.get(locale);
  	if (promise == null) {
@@ -281,6 +283,8 @@ index a7fde2ca9184d83f244b5a88381457d833eca3bf..b142ae1a61fb51340f5ce7aae8f54007
 +		const raw = i18nCache.loadTranslations(locale);
 +		if (raw != null && typeof raw.then !== "function") {
 +			promise = makeFulfilledPromise(raw);
++		} else if (raw != null && raw.status === "fulfilled" && raw.value !== void 0) {
++			promise = raw;
 +		} else {
 +			const pending = raw.then((value) => {
 +				pending.status = "fulfilled";
@@ -486,7 +490,7 @@ index 174ff9f4f341ebd2814cdbdee21135ecc66be514..a90524fc9d77da6e83f80af155567794
    const i18nCache = getReactI18nCache();
    let i18nCacheTranslationPromises = translationPromises.get(i18nCache);
    if (i18nCacheTranslationPromises == null) {
-@@ -20,14 +61,31 @@ export function loadTranslations(locale: string): Promise<LocaleTranslations> {
+@@ -20,14 +61,37 @@ export function loadTranslations(locale: string): Promise<LocaleTranslations> {
    let promise = i18nCacheTranslationPromises.get(locale);
    if (promise == null) {
      // TODO: Support promise caching in i18nCache in a separate PR.
@@ -496,10 +500,16 @@ index 174ff9f4f341ebd2814cdbdee21135ecc66be514..a90524fc9d77da6e83f80af155567794
 -        `Failed to load translations for locale "${locale}". Falling back to an empty translation snapshot.`,
 -        error
 +    const raw = i18nCache.loadTranslations(locale) as
-+      | Promise<LocaleTranslations>
++      | FulfilledThenable<LocaleTranslations>
 +      | LocaleTranslations;
 +    if (raw != null && typeof (raw as PromiseLike<LocaleTranslations>).then !== 'function') {
 +      promise = makeFulfilledPromise(raw as LocaleTranslations);
++    } else if (
++      raw != null &&
++      (raw as FulfilledThenable<LocaleTranslations>).status === 'fulfilled' &&
++      (raw as FulfilledThenable<LocaleTranslations>).value !== undefined
++    ) {
++      promise = raw as FulfilledThenable<LocaleTranslations>;
 +    } else {
 +      const pending: FulfilledThenable<LocaleTranslations> = (
 +        raw as Promise<LocaleTranslations>
