@@ -409,4 +409,304 @@ describe("gt-i18n, @generaltranslation/format, gt-react-native, react-core, and 
       b: "Settings",
     });
   });
+
+  it("defers SHA-256 hashing in gt-i18n msg() and msgString() until $_hash is read (CJS and ESM)", () => {
+    const raw = runMobileNode(`
+      import { createRequire } from "node:module";
+      import path from "node:path";
+      import { pathToFileURL } from "node:url";
+
+      const mobileReq = createRequire(process.cwd() + "/package.json");
+      const gtReq = createRequire(mobileReq.resolve("gt-react-native/package.json"));
+      const React = mobileReq("react");
+      const { renderToStaticMarkup } = mobileReq("react-dom/server");
+      const gtDistDir = path.dirname(gtReq.resolve("gt-i18n"));
+
+      async function verifyModule(mod, internalMod, stringMod) {
+        const { msg, decodeMsg, decodeOptions, mFallback } = mod;
+        const { hashMessage, isEncodedTranslationOptions } = internalMod;
+        const { msgString, hashStringMessage } = stringMod;
+
+        const encoded = msg("Grove", { $context: "color theme name" });
+        const encodedColon = msg("Error: failed", { $context: "toast" });
+        const encodedPlural = msg("{n, plural, one {# thread} other {# threads}}", { n: 2, $context: "count" });
+        const decoded = decodeOptions(encoded);
+        const decodedPlural = decodeOptions(encodedPlural);
+
+        const descBefore = Object.getOwnPropertyDescriptor(decoded, "$_hash");
+        const isEncodedBefore = isEncodedTranslationOptions(decoded);
+        const keysBefore = Object.keys(decoded);
+        const fallbackText = mFallback(encoded);
+        const fallbackColon = decodeMsg(encodedColon);
+        const descAfterChecks = Object.getOwnPropertyDescriptor(decoded, "$_hash");
+
+        const expectedHash = hashMessage("Grove", { $format: "ICU", $context: "color theme name" });
+        const actualHash = decoded.$_hash;
+        const descAfterRead = Object.getOwnPropertyDescriptor(decoded, "$_hash");
+
+        const encodedStr = msgString("Grove", { $context: "color theme name" });
+        const decodedStr = decodeOptions(encodedStr);
+        const strDescBefore = Object.getOwnPropertyDescriptor(decodedStr, "$_hash");
+        const strIsEncodedBefore = isEncodedTranslationOptions(decodedStr);
+        const strKeysBefore = Object.keys(decodedStr);
+        const strDescAfterChecks = Object.getOwnPropertyDescriptor(decodedStr, "$_hash");
+        const expectedStrHash = hashStringMessage("Grove", { $context: "color theme name" });
+        const actualStrHash = decodedStr.$_hash;
+        const strDescAfterRead = Object.getOwnPropertyDescriptor(decodedStr, "$_hash");
+
+        return {
+          lazyGetterBeforeRead: typeof descBefore?.get === "function" && descBefore.enumerable === true,
+          stillLazyAfterChecks: typeof descAfterChecks?.get === "function",
+          isEncodedBefore,
+          keysIncludeHash: keysBefore.includes("$_hash"),
+          fallbackText,
+          fallbackColon,
+          hashMatches: actualHash === expectedHash && actualHash.length > 0,
+          memoizedValueAfterRead:
+            descAfterRead?.get === undefined &&
+            descAfterRead?.value === expectedHash &&
+            descAfterRead?.enumerable === true &&
+            descAfterRead?.writable === true &&
+            descAfterRead?.configurable === true,
+          pluralLazyBefore: typeof Object.getOwnPropertyDescriptor(decodedPlural, "$_hash")?.get === "function",
+          strLazyBefore: typeof strDescBefore?.get === "function" && strDescBefore.enumerable === true,
+          strIsEncodedBefore,
+          strKeysIncludeHash: strKeysBefore.includes("$_hash"),
+          strStillLazyAfterChecks: typeof strDescAfterChecks?.get === "function",
+          strHashMatches: actualStrHash === expectedStrHash && actualStrHash.length > 0,
+          strMemoizedAfterRead:
+            strDescAfterRead?.get === undefined && strDescAfterRead?.value === expectedStrHash,
+        };
+      }
+
+      const cjsResult = await verifyModule(
+        gtReq("gt-i18n"),
+        gtReq("gt-i18n/internal"),
+        gtReq("gt-i18n/internal/string"),
+      );
+      const esmResult = await verifyModule(
+        await import(pathToFileURL(path.join(gtDistDir, "index.mjs")).href),
+        await import(pathToFileURL(path.join(gtDistDir, "internal.mjs")).href),
+        await import(pathToFileURL(path.join(gtDistDir, "internal-string.mjs")).href),
+      );
+
+      // Verify English InternalGTProvider m() never triggers $_hash, while Spanish m() resolves the translation lazily.
+      const { I18nStore, ReactI18nCache, initializeI18nConfig, setI18nStore, setReactI18nCache, msg, decodeOptions } =
+        gtReq("@generaltranslation/react-core/pure");
+      const { InternalGTProvider } = gtReq("@generaltranslation/react-core/components");
+      const { useMessages } = gtReq("@generaltranslation/react-core/hooks");
+      const { hashMessage } = gtReq("gt-i18n/internal");
+
+      const cfg = { defaultLocale: "en", locales: ["en", "es"] };
+      initializeI18nConfig(cfg, "SPA");
+      setReactI18nCache(new ReactI18nCache(cfg));
+      const store = new I18nStore();
+      setI18nStore(store);
+
+      const enEncoded = msg("Grove", { $context: "theme" });
+      const enPluralEncoded = msg("{n, plural, one {# thread} other {# threads}}", { n: 2, $context: "rows" });
+      const esEncoded = msg("Settings", { $context: "sidebar" });
+      const esHash = hashMessage("Settings", { $format: "ICU", $context: "sidebar" });
+
+      let enRendered = "";
+      let enPluralRendered = "";
+      function EnProbe() {
+        const m = useMessages();
+        enRendered = m(enEncoded);
+        enPluralRendered = m(enPluralEncoded);
+        return null;
+      }
+      renderToStaticMarkup(
+        React.createElement(
+          InternalGTProvider,
+          {
+            locale: "en",
+            enableI18n: true,
+            translations: { en: {} },
+            i18nStore: store,
+            setLocale: () => {},
+            setRegion: () => {},
+            setEnableI18n: () => {},
+          },
+          React.createElement(EnProbe),
+        ),
+      );
+      const enStillLazy = typeof Object.getOwnPropertyDescriptor(decodeOptions(enEncoded), "$_hash")?.get === "function";
+      const enPluralStillLazy =
+        typeof Object.getOwnPropertyDescriptor(decodeOptions(enPluralEncoded), "$_hash")?.get === "function";
+
+      let esRendered = "";
+      function EsProbe() {
+        const m = useMessages();
+        esRendered = m(esEncoded);
+        return null;
+      }
+      renderToStaticMarkup(
+        React.createElement(
+          InternalGTProvider,
+          {
+            locale: "es",
+            enableI18n: true,
+            translations: { es: { [esHash]: "Configuración" } },
+            i18nStore: store,
+            setLocale: () => {},
+            setRegion: () => {},
+            setEnableI18n: () => {},
+          },
+          React.createElement(EsProbe),
+        ),
+      );
+      const esHashMemoized = Object.getOwnPropertyDescriptor(decodeOptions(esEncoded), "$_hash")?.value === esHash;
+
+      console.log(JSON.stringify({
+        cjsResult,
+        esmResult,
+        enRendered,
+        enPluralRendered,
+        enStillLazy,
+        enPluralStillLazy,
+        esRendered,
+        esHashMemoized,
+      }));
+    `);
+
+    const expectedModuleResult = {
+      lazyGetterBeforeRead: true,
+      stillLazyAfterChecks: true,
+      isEncodedBefore: true,
+      keysIncludeHash: true,
+      fallbackText: "Grove",
+      fallbackColon: "Error: failed",
+      hashMatches: true,
+      memoizedValueAfterRead: true,
+      pluralLazyBefore: true,
+      strLazyBefore: true,
+      strIsEncodedBefore: true,
+      strKeysIncludeHash: true,
+      strStillLazyAfterChecks: true,
+      strHashMatches: true,
+      strMemoizedAfterRead: true,
+    };
+
+    expect(JSON.parse(raw)).toEqual({
+      cjsResult: expectedModuleResult,
+      esmResult: expectedModuleResult,
+      enRendered: "Grove",
+      enPluralRendered: "2 threads",
+      enStillLazy: true,
+      enPluralStillLazy: true,
+      esRendered: "Configuración",
+      esHashMemoized: true,
+    });
+  });
+
+  it("defers @expo/ui installOnUIRuntime until ensureExpoUIWorkletsInstalled or useNativeState is called", () => {
+    const raw = runMobileNode(`
+      import { createRequire, registerHooks } from "node:module";
+      import path from "node:path";
+      import { pathToFileURL } from "node:url";
+
+      const mobileReq = createRequire(process.cwd() + "/package.json");
+      const expoUiDir = path.dirname(mobileReq.resolve("@expo/ui/package.json"));
+      const stateDir = path.join(expoUiDir, "build/State");
+
+      const expoMock = "data:text/javascript," + encodeURIComponent(\`
+        export let installCalls = 0;
+        export const installedHolders = [];
+        export function installOnUIRuntime(holder) {
+          installCalls += 1;
+          installedHolders.push(holder);
+        }
+        export function requireNativeModule(name) {
+          return {
+            ObservableState: class ObservableState {
+              constructor(init) { this._v = init.value; }
+              getValue() { return this._v; }
+              setValue(next) { this._v = next.value; }
+              setOnChange() {}
+            },
+            WorkletCallback: class WorkletCallback {},
+          };
+        }
+        export function useReleasingSharedObject(factory) { return factory(); }
+        export function useReleasingSharedObjectWithLifecycle({ factory }) { return factory(); }
+      \`);
+      const workletsMock = "data:text/javascript," + encodeURIComponent(\`
+        export const uiRuntimeHolder = { id: "ui-runtime-holder" };
+        export let serializerCalls = 0;
+        export const worklets = {
+          getUIRuntimeHolder: () => uiRuntimeHolder,
+          registerCustomSerializable: () => { serializerCalls += 1; },
+          isWorkletFunction: () => true,
+          createSerializable: (fn) => fn,
+        };
+      \`);
+      const reactMock = "data:text/javascript," + encodeURIComponent(\`
+        export function useRef(initial) { return { current: initial }; }
+      \`);
+
+      const hooks = registerHooks({
+        resolve(specifier, context, nextResolve) {
+          if (specifier === "expo") return { url: expoMock, shortCircuit: true };
+          if (specifier === "react") return { url: reactMock, shortCircuit: true };
+          if (specifier === "./optionalWorklets" && context.parentURL?.includes("/@expo/ui/build/State/")) {
+            return { url: workletsMock, shortCircuit: true };
+          }
+          if (specifier.startsWith("./") && context.parentURL?.includes("/@expo/ui/build/State/") && !specifier.endsWith(".js")) {
+            return nextResolve(specifier + ".js", context);
+          }
+          return nextResolve(specifier, context);
+        },
+      });
+
+      const expoMod = await import(expoMock);
+      const workletsMod = await import(workletsMock);
+      const stateMod = await import(pathToFileURL(path.join(stateDir, "index.js")).href);
+
+      const callsAfterImport = {
+        install: expoMod.installCalls,
+        serializer: workletsMod.serializerCalls,
+      };
+
+      const state = stateMod.useNativeState("hello");
+      const callsAfterUseNativeState = {
+        install: expoMod.installCalls,
+        serializer: workletsMod.serializerCalls,
+        holderMatched: expoMod.installedHolders[0] === workletsMod.uiRuntimeHolder,
+        initialValue: state.get(),
+      };
+
+      state.set("world");
+      stateMod.ensureExpoUIWorkletsInstalled();
+      stateMod.ensureExpoUIWorkletsInstalled();
+      const callsAfterExplicitEnsure = {
+        install: expoMod.installCalls,
+        serializer: workletsMod.serializerCalls,
+        updatedValue: state.value,
+      };
+
+      hooks.deregister();
+
+      console.log(JSON.stringify({
+        callsAfterImport,
+        callsAfterUseNativeState,
+        callsAfterExplicitEnsure,
+      }));
+    `);
+
+    expect(JSON.parse(raw)).toEqual({
+      callsAfterImport: { install: 0, serializer: 0 },
+      callsAfterUseNativeState: {
+        install: 1,
+        serializer: 1,
+        holderMatched: true,
+        initialValue: "hello",
+      },
+      callsAfterExplicitEnsure: {
+        install: 1,
+        serializer: 1,
+        updatedValue: "world",
+      },
+    });
+  });
 });

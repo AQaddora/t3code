@@ -363,7 +363,7 @@ function WorkspaceColumns(
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- ensures the iPad Home sidebar mounts after a safety timeout if the initial thread never lands
   useEffect(() => {
     if (!deferPrimaryContent) return;
-    const timer = setTimeout(() => setPrimaryDeferTimedOut(true), 500);
+    const timer = setTimeout(() => setPrimaryDeferTimedOut(true), 2_000);
     return () => clearTimeout(timer);
   }, [deferPrimaryContent]);
   const handleNativeDismiss = (key: string, native: boolean) => {

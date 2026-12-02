@@ -1,14 +1,150 @@
+diff --git a/dist/index.cjs b/dist/index.cjs
+index c5f31cc..df46c32 100644
+--- a/dist/index.cjs
++++ b/dist/index.cjs
+@@ -64,31 +64,36 @@ function msg(message, options) {
+ 		}));
+ 	}
+ 	if (!options) return message;
+-	const variables = require_versionId.extractVariables(options);
+ 	let interpolatedString;
+-	try {
+-		interpolatedString = (0, _generaltranslation_format.formatMessage)(message, {
+-			locales: [generaltranslation_internal.libraryDefaultLocale],
+-			variables: {
+-				...variables,
+-				[generaltranslation_internal.VAR_IDENTIFIER]: "other"
+-			}
+-		});
+-	} catch {
+-		require_versionId.logger_default.warn(require_versionId.createInterpolationFailureMessage(message));
+-		return message;
++	if (!/[{}<]|''/.test(message)) interpolatedString = message;
++	else {
++		const variables = require_versionId.extractVariables(options);
++		try {
++			interpolatedString = (0, _generaltranslation_format.formatMessage)(message, {
++				locales: [generaltranslation_internal.libraryDefaultLocale],
++				variables: {
++					...variables,
++					[generaltranslation_internal.VAR_IDENTIFIER]: "other"
++				}
++			});
++		} catch {
++			require_versionId.logger_default.warn(require_versionId.createInterpolationFailureMessage(message));
++			return message;
++		}
+ 	}
+ 	const $_source = message;
+-	const $_hash = options.$_hash || require_versionId.hashMessage(message, {
+-		$format: "ICU",
+-		...options
+-	});
+ 	const encodedOptions = {
+ 		...options,
+-		$_source,
+-		$_hash
++		$_source
+ 	};
+-	return require_msgString.encodeMsg(interpolatedString, encodedOptions);
++	if (options.$_hash) encodedOptions.$_hash = options.$_hash;
++	else require_msgString.defineLazyHash(encodedOptions, () => require_versionId.hashMessage(message, {
++		$format: "$format" in encodedOptions ? encodedOptions.$format : "ICU",
++		$context: encodedOptions.$context,
++		$maxChars: encodedOptions.$maxChars,
++		$requiresReview: encodedOptions.$requiresReview
++	}));
++	return require_msgString.encodeLazyMsg(interpolatedString, encodedOptions);
+ }
+ //#endregion
+ //#region src/translation-functions/msg/decodeMsg.ts
+diff --git a/dist/index.mjs b/dist/index.mjs
+index a37c31e..27cdef7 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -1,5 +1,5 @@
+ import { T as logger_default, a as getLocaleProperties, b as extractVariables, c as resolveCanonicalLocale, h as resolveStringContentWithFallback, i as getLocale, l as getWritableConditionStore, m as resolveStringContent, n as hashMessage, o as getLocales, r as getDefaultLocale, s as getRegion, t as getVersionId, v as interpolateIcuMessage, y as createInterpolationFailureMessage } from "./versionId-BDwkPmu8.mjs";
+-import { r as encodeMsg, t as msgString } from "./msgString-C-b5XBju.mjs";
++import { a as defineLazyHash, i as encodeLazyMsg, t as msgString } from "./msgString-C-b5XBju.mjs";
+ import { n as decodeOptions, t as isEncodedTranslationOptions } from "./isEncodedTranslationOptions-CmlRuckr.mjs";
+ import { VAR_IDENTIFIER, libraryDefaultLocale } from "generaltranslation/internal";
+ import { formatMessage } from "@generaltranslation/format";
+@@ -63,31 +63,36 @@ function msg(message, options) {
+ 		}));
+ 	}
+ 	if (!options) return message;
+-	const variables = extractVariables(options);
+ 	let interpolatedString;
+-	try {
+-		interpolatedString = formatMessage(message, {
+-			locales: [libraryDefaultLocale],
+-			variables: {
+-				...variables,
+-				[VAR_IDENTIFIER]: "other"
+-			}
+-		});
+-	} catch {
+-		logger_default.warn(createInterpolationFailureMessage(message));
+-		return message;
++	if (!/[{}<]|''/.test(message)) interpolatedString = message;
++	else {
++		const variables = extractVariables(options);
++		try {
++			interpolatedString = formatMessage(message, {
++				locales: [libraryDefaultLocale],
++				variables: {
++					...variables,
++					[VAR_IDENTIFIER]: "other"
++				}
++			});
++		} catch {
++			logger_default.warn(createInterpolationFailureMessage(message));
++			return message;
++		}
+ 	}
+ 	const $_source = message;
+-	const $_hash = options.$_hash || hashMessage(message, {
+-		$format: "ICU",
+-		...options
+-	});
+ 	const encodedOptions = {
+ 		...options,
+-		$_source,
+-		$_hash
++		$_source
+ 	};
+-	return encodeMsg(interpolatedString, encodedOptions);
++	if (options.$_hash) encodedOptions.$_hash = options.$_hash;
++	else defineLazyHash(encodedOptions, () => hashMessage(message, {
++		$format: "$format" in encodedOptions ? encodedOptions.$format : "ICU",
++		$context: encodedOptions.$context,
++		$maxChars: encodedOptions.$maxChars,
++		$requiresReview: encodedOptions.$requiresReview
++	}));
++	return encodeLazyMsg(interpolatedString, encodedOptions);
+ }
+ //#endregion
+ //#region src/translation-functions/msg/decodeMsg.ts
 diff --git a/dist/isEncodedTranslationOptions-CmlRuckr.mjs b/dist/isEncodedTranslationOptions-CmlRuckr.mjs
-index 4907962913b5b4c2adc4cd3b7f0bc80f5442fcee..58ee888c3938eafa7205e00d5e7ca7b2d07804f3 100644
+index 4907962..ae4d76f 100644
 --- a/dist/isEncodedTranslationOptions-CmlRuckr.mjs
 +++ b/dist/isEncodedTranslationOptions-CmlRuckr.mjs
-@@ -5,11 +5,40 @@ import { decode } from "generaltranslation/internal";
+@@ -5,11 +5,51 @@ import { decode } from "generaltranslation/internal";
  * @param encodedMsg The message to decode.
  * @returns The decoded options.
  */
 +// T3 patch: cache decoded options (shared with encodeMsg), fast-reject non-JSON tails, and reuse TextDecoder.
 +const MAX_DECODED_OPTIONS_CACHE = 2e3;
++const MAX_LAZY_ENCODED_OPTIONS = 4096;
 +const decodedOptionsCache = /* @__PURE__ */ new Map();
++const lazyEncodedOptions = /* @__PURE__ */ new Map();
++let nextLazyMsgId = 0;
++function registerLazyEncodedOptions(message, options) {
++	if (lazyEncodedOptions.size >= MAX_LAZY_ENCODED_OPTIONS) return null;
++	const encoded = `${message}:\0t3m${++nextLazyMsgId}`;
++	lazyEncodedOptions.set(encoded, options);
++	return encoded;
++}
 +let sharedTextDecoder;
 +function cacheDecodedOptions(encodedMsg, options) {
 +	if (decodedOptionsCache.size >= MAX_DECODED_OPTIONS_CACHE) {
@@ -32,6 +168,8 @@ index 4907962913b5b4c2adc4cd3b7f0bc80f5442fcee..58ee888c3938eafa7205e00d5e7ca7b2
 -	if (encodedMsg.lastIndexOf(":") === -1) return null;
 -	const optionsEncoding = encodedMsg.slice(encodedMsg.lastIndexOf(":") + 1);
 +	if (typeof encodedMsg !== "string") return null;
++	const lazy = lazyEncodedOptions.get(encodedMsg);
++	if (lazy !== void 0) return lazy;
 +	const cached = decodedOptionsCache.get(encodedMsg);
 +	if (cached !== void 0) return cached;
 +	const colonIndex = encodedMsg.lastIndexOf(":");
@@ -46,26 +184,42 @@ index 4907962913b5b4c2adc4cd3b7f0bc80f5442fcee..58ee888c3938eafa7205e00d5e7ca7b2
  	} catch {
  		return null;
  	}
-@@ -24,6 +53,6 @@ function isEncodedTranslationOptions(decodedOptions) {
- 	return typeof decodedOptions.$_hash === "string" && typeof decodedOptions.$_source === "string";
+@@ -21,9 +61,12 @@ function decodeOptions(encodedMsg) {
+ * These required options are added by msg() during the encoding process.
+ */
+ function isEncodedTranslationOptions(decodedOptions) {
+-	return typeof decodedOptions.$_hash === "string" && typeof decodedOptions.$_source === "string";
++	if (typeof decodedOptions.$_source !== "string") return false;
++	const desc = Object.getOwnPropertyDescriptor(decodedOptions, "$_hash");
++	if (desc !== void 0) return typeof desc.get === "function" || typeof desc.value === "string";
++	return typeof decodedOptions.$_hash === "string";
  }
  //#endregion
 -export { decodeOptions as n, isEncodedTranslationOptions as t };
-+export { cacheDecodedOptions as r, decodeOptions as n, isEncodedTranslationOptions as t };
++export { registerLazyEncodedOptions as i, cacheDecodedOptions as r, decodeOptions as n, isEncodedTranslationOptions as t };
  
  //# sourceMappingURL=isEncodedTranslationOptions-CmlRuckr.mjs.map
 \ No newline at end of file
 diff --git a/dist/isEncodedTranslationOptions-ab8RTutO.cjs b/dist/isEncodedTranslationOptions-ab8RTutO.cjs
-index b13c6b0cd2a5576aabe322ff1274aeab3a7f2668..d58b0dbae17ab97da25b2b1cf4f62fc8392f3b10 100644
+index b13c6b0..2ade91d 100644
 --- a/dist/isEncodedTranslationOptions-ab8RTutO.cjs
 +++ b/dist/isEncodedTranslationOptions-ab8RTutO.cjs
-@@ -5,11 +5,40 @@ let generaltranslation_internal = require("generaltranslation/internal");
+@@ -5,11 +5,51 @@ let generaltranslation_internal = require("generaltranslation/internal");
  * @param encodedMsg The message to decode.
  * @returns The decoded options.
  */
 +// T3 patch: cache decoded options (shared with encodeMsg), fast-reject non-JSON tails, and reuse TextDecoder.
 +const MAX_DECODED_OPTIONS_CACHE = 2e3;
++const MAX_LAZY_ENCODED_OPTIONS = 4096;
 +const decodedOptionsCache = /* @__PURE__ */ new Map();
++const lazyEncodedOptions = /* @__PURE__ */ new Map();
++let nextLazyMsgId = 0;
++function registerLazyEncodedOptions(message, options) {
++	if (lazyEncodedOptions.size >= MAX_LAZY_ENCODED_OPTIONS) return null;
++	const encoded = `${message}:\0t3m${++nextLazyMsgId}`;
++	lazyEncodedOptions.set(encoded, options);
++	return encoded;
++}
 +let sharedTextDecoder;
 +function cacheDecodedOptions(encodedMsg, options) {
 +	if (decodedOptionsCache.size >= MAX_DECODED_OPTIONS_CACHE) {
@@ -89,6 +243,8 @@ index b13c6b0cd2a5576aabe322ff1274aeab3a7f2668..d58b0dbae17ab97da25b2b1cf4f62fc8
 -	if (encodedMsg.lastIndexOf(":") === -1) return null;
 -	const optionsEncoding = encodedMsg.slice(encodedMsg.lastIndexOf(":") + 1);
 +	if (typeof encodedMsg !== "string") return null;
++	const lazy = lazyEncodedOptions.get(encodedMsg);
++	if (lazy !== void 0) return lazy;
 +	const cached = decodedOptionsCache.get(encodedMsg);
 +	if (cached !== void 0) return cached;
 +	const colonIndex = encodedMsg.lastIndexOf(":");
@@ -103,8 +259,15 @@ index b13c6b0cd2a5576aabe322ff1274aeab3a7f2668..d58b0dbae17ab97da25b2b1cf4f62fc8
  	} catch {
  		return null;
  	}
-@@ -24,6 +53,12 @@ function isEncodedTranslationOptions(decodedOptions) {
- 	return typeof decodedOptions.$_hash === "string" && typeof decodedOptions.$_source === "string";
+@@ -21,9 +61,18 @@ function decodeOptions(encodedMsg) {
+ * These required options are added by msg() during the encoding process.
+ */
+ function isEncodedTranslationOptions(decodedOptions) {
+-	return typeof decodedOptions.$_hash === "string" && typeof decodedOptions.$_source === "string";
++	if (typeof decodedOptions.$_source !== "string") return false;
++	const desc = Object.getOwnPropertyDescriptor(decodedOptions, "$_hash");
++	if (desc !== void 0) return typeof desc.get === "function" || typeof desc.value === "string";
++	return typeof decodedOptions.$_hash === "string";
  }
  //#endregion
 +Object.defineProperty(exports, "cacheDecodedOptions", {
@@ -116,14 +279,27 @@ index b13c6b0cd2a5576aabe322ff1274aeab3a7f2668..d58b0dbae17ab97da25b2b1cf4f62fc8
  Object.defineProperty(exports, "decodeOptions", {
  	enumerable: true,
  	get: function() {
+@@ -36,5 +85,11 @@ Object.defineProperty(exports, "isEncodedTranslationOptions", {
+ 		return isEncodedTranslationOptions;
+ 	}
+ });
++Object.defineProperty(exports, "registerLazyEncodedOptions", {
++	enumerable: true,
++	get: function() {
++		return registerLazyEncodedOptions;
++	}
++});
+ 
+ //# sourceMappingURL=isEncodedTranslationOptions-ab8RTutO.cjs.map
+\ No newline at end of file
 diff --git a/dist/msgString-C-b5XBju.mjs b/dist/msgString-C-b5XBju.mjs
-index c2743e52f71bbc5bfcd9a0d1dbaeaff577731d45..64ef351ab2517054cef027bfb3de1366c9324fe5 100644
+index c2743e5..9a5d404 100644
 --- a/dist/msgString-C-b5XBju.mjs
 +++ b/dist/msgString-C-b5XBju.mjs
-@@ -1,9 +1,12 @@
+@@ -1,9 +1,54 @@
  import { encode } from "generaltranslation/internal";
  import { hashSource } from "generaltranslation/id";
-+import { r as cacheDecodedOptions } from "./isEncodedTranslationOptions-CmlRuckr.mjs";
++import { i as registerLazyEncodedOptions, r as cacheDecodedOptions } from "./isEncodedTranslationOptions-CmlRuckr.mjs";
  //#region src/translation-functions/msg/encodeMsg.ts
  /** Encodes message metadata for later resolution by an `m` function. */
  function encodeMsg(message, options) {
@@ -131,14 +307,88 @@ index c2743e52f71bbc5bfcd9a0d1dbaeaff577731d45..64ef351ab2517054cef027bfb3de1366
 +	const encoded = `${message}:${encode(JSON.stringify(options))}`;
 +	cacheDecodedOptions(encoded, options);
 +	return encoded;
++}
++// T3 patch: defer SHA-256 hashing and base64 JSON encoding for msg()/msgString() until $_hash is read.
++function defineLazyHash(target, computeHash) {
++	let computed;
++	Object.defineProperty(target, "$_hash", {
++		enumerable: true,
++		configurable: true,
++		get() {
++			if (computed === void 0) {
++				computed = computeHash();
++				Object.defineProperty(target, "$_hash", {
++					value: computed,
++					enumerable: true,
++					writable: true,
++					configurable: true
++				});
++			}
++			if (this !== target && this != null) {
++				Object.defineProperty(this, "$_hash", {
++					value: computed,
++					enumerable: true,
++					writable: true,
++					configurable: true
++				});
++			}
++			return computed;
++		},
++		set(value) {
++			if (this === target) computed = value;
++			Object.defineProperty(this, "$_hash", {
++				value,
++				enumerable: true,
++				writable: true,
++				configurable: true
++			});
++		}
++	});
++}
++function encodeLazyMsg(message, options) {
++	const lazy = registerLazyEncodedOptions(message, options);
++	if (lazy !== null) return lazy;
++	return encodeMsg(message, options);
  }
  //#endregion
  //#region src/utils/hashStringMessage.ts
+@@ -39,18 +84,21 @@ function msgString(message, options) {
+ 		}));
+ 	}
+ 	if (!options) return message;
+-	const stringOptions = {
++	const encodedOptions = {
+ 		...options,
+-		$format: "STRING"
+-	};
+-	const $_hash = hashStringMessage(message, stringOptions);
+-	return encodeMsg(message, {
+-		...stringOptions,
+-		$_hash,
++		$format: "STRING",
+ 		$_source: message
+-	});
++	};
++	if (options.$_hash != null) encodedOptions.$_hash = options.$_hash;
++	else defineLazyHash(encodedOptions, () => hashStringMessage(message, {
++		$context: encodedOptions.$context,
++		$maxChars: encodedOptions.$maxChars,
++		$requiresReview: encodedOptions.$requiresReview,
++		$format: "STRING"
++	}));
++	return encodeLazyMsg(message, encodedOptions);
+ }
+ //#endregion
+-export { hashStringMessage as n, encodeMsg as r, msgString as t };
++export { defineLazyHash as a, encodeLazyMsg as i, hashStringMessage as n, encodeMsg as r, msgString as t };
+ 
+ //# sourceMappingURL=msgString-C-b5XBju.mjs.map
+\ No newline at end of file
 diff --git a/dist/msgString-CSHG5PMt.cjs b/dist/msgString-CSHG5PMt.cjs
-index 7101eeb8c6e809c456136ef5fb0a6b43b99e67f8..90bdf9f27e878154c04882feef7c3ddb0b682147 100644
+index 7101eeb..60edcd1 100644
 --- a/dist/msgString-CSHG5PMt.cjs
 +++ b/dist/msgString-CSHG5PMt.cjs
-@@ -1,9 +1,12 @@
+@@ -1,9 +1,54 @@
  let generaltranslation_internal = require("generaltranslation/internal");
  let generaltranslation_id = require("generaltranslation/id");
 +const require_isEncodedTranslationOptions = require("./isEncodedTranslationOptions-ab8RTutO.cjs");
@@ -149,14 +399,121 @@ index 7101eeb8c6e809c456136ef5fb0a6b43b99e67f8..90bdf9f27e878154c04882feef7c3ddb
 +	const encoded = `${message}:${(0, generaltranslation_internal.encode)(JSON.stringify(options))}`;
 +	require_isEncodedTranslationOptions.cacheDecodedOptions(encoded, options);
 +	return encoded;
++}
++// T3 patch: defer SHA-256 hashing and base64 JSON encoding for msg()/msgString() until $_hash is read.
++function defineLazyHash(target, computeHash) {
++	let computed;
++	Object.defineProperty(target, "$_hash", {
++		enumerable: true,
++		configurable: true,
++		get() {
++			if (computed === void 0) {
++				computed = computeHash();
++				Object.defineProperty(target, "$_hash", {
++					value: computed,
++					enumerable: true,
++					writable: true,
++					configurable: true
++				});
++			}
++			if (this !== target && this != null) {
++				Object.defineProperty(this, "$_hash", {
++					value: computed,
++					enumerable: true,
++					writable: true,
++					configurable: true
++				});
++			}
++			return computed;
++		},
++		set(value) {
++			if (this === target) computed = value;
++			Object.defineProperty(this, "$_hash", {
++				value,
++				enumerable: true,
++				writable: true,
++				configurable: true
++			});
++		}
++	});
++}
++function encodeLazyMsg(message, options) {
++	const lazy = require_isEncodedTranslationOptions.registerLazyEncodedOptions(message, options);
++	if (lazy !== null) return lazy;
++	return encodeMsg(message, options);
  }
  //#endregion
  //#region src/utils/hashStringMessage.ts
+@@ -39,18 +84,33 @@ function msgString(message, options) {
+ 		}));
+ 	}
+ 	if (!options) return message;
+-	const stringOptions = {
++	const encodedOptions = {
+ 		...options,
+-		$format: "STRING"
+-	};
+-	const $_hash = hashStringMessage(message, stringOptions);
+-	return encodeMsg(message, {
+-		...stringOptions,
+-		$_hash,
++		$format: "STRING",
+ 		$_source: message
+-	});
++	};
++	if (options.$_hash != null) encodedOptions.$_hash = options.$_hash;
++	else defineLazyHash(encodedOptions, () => hashStringMessage(message, {
++		$context: encodedOptions.$context,
++		$maxChars: encodedOptions.$maxChars,
++		$requiresReview: encodedOptions.$requiresReview,
++		$format: "STRING"
++	}));
++	return encodeLazyMsg(message, encodedOptions);
+ }
+ //#endregion
++Object.defineProperty(exports, "defineLazyHash", {
++	enumerable: true,
++	get: function() {
++		return defineLazyHash;
++	}
++});
++Object.defineProperty(exports, "encodeLazyMsg", {
++	enumerable: true,
++	get: function() {
++		return encodeLazyMsg;
++	}
++});
+ Object.defineProperty(exports, "encodeMsg", {
+ 	enumerable: true,
+ 	get: function() {
 diff --git a/dist/versionId-BDwkPmu8.mjs b/dist/versionId-BDwkPmu8.mjs
-index 48cc2687aec4b8ba06db2295bec60e95dfaf624f..6ef33946756844b79ffbe57af9eeb7cd18a6f99c 100644
+index 48cc268..33b1c0b 100644
 --- a/dist/versionId-BDwkPmu8.mjs
 +++ b/dist/versionId-BDwkPmu8.mjs
-@@ -398,9 +398,32 @@ function formatMessage$1(encodedMsg, variables, locales, dataFormat) {
+@@ -359,7 +359,21 @@ function initializeI18nConfig(params = {}) {
+ * TODO: next major version, options should be Record<string, string>
+ */
+ function extractVariables(options) {
+-	return Object.fromEntries(Object.entries(options).filter(([key]) => key !== "$id" && key !== "$context" && key !== "$maxChars" && key !== "$hash" && key !== "$_hash" && key !== "$_source" && key !== "$_fallback" && key !== "$format" && key !== "$locale" && key !== "$requiresReview"));
++	const result = {};
++	for (const key of Object.keys(options)) {
++		if (key !== "$id" && key !== "$context" && key !== "$maxChars" && key !== "$hash" && key !== "$_hash" && key !== "$_source" && key !== "$_fallback" && key !== "$format" && key !== "$locale" && key !== "$requiresReview") result[key] = options[key];
++	}
++	return result;
++}
++function copyOptionsPreservingLazyHash(options) {
++	const hashDesc = options != null ? Object.getOwnPropertyDescriptor(options, "$_hash") : void 0;
++	if (hashDesc && typeof hashDesc.get === "function") {
++		const copy = {};
++		for (const key of Object.keys(options)) if (key !== "$_hash") copy[key] = options[key];
++		Object.defineProperty(copy, "$_hash", hashDesc);
++		return copy;
++	}
++	return { ...options };
+ }
+ //#endregion
+ //#region src/translation-functions/utils/messages.ts
+@@ -398,9 +412,32 @@ function formatMessage$1(encodedMsg, variables, locales, dataFormat) {
  * @param {TranslationOptions} options - The options to interpolate.
  * @returns {string} - The interpolated message.
  */
@@ -189,7 +546,71 @@ index 48cc2687aec4b8ba06db2295bec60e95dfaf624f..6ef33946756844b79ffbe57af9eeb7cd
  	const variables = extractVariables(options);
  	try {
  		const declaredVars = extractVars(source || "");
-@@ -637,16 +660,23 @@ function resolveCanonicalLocale$1(locale) {
+@@ -411,10 +448,11 @@ function interpolateIcuMessage(encodedMsg, options) {
+ 		}, options.$locale, options.$format), { maxChars: options.$maxChars });
+ 	} catch {
+ 		logger_default.warn(createInterpolationFailureMessage(encodedMsg));
+-		if (options.$_fallback != null) return interpolateIcuMessage(options.$_fallback, {
+-			...options,
+-			$_fallback: void 0
+-		});
++		if (options.$_fallback != null) {
++			const fallbackOptions = copyOptionsPreservingLazyHash(options);
++			fallbackOptions.$_fallback = void 0;
++			return interpolateIcuMessage(options.$_fallback, fallbackOptions);
++		}
+ 		return formatCutoff(encodedMsg, { maxChars: options.$maxChars });
+ 	}
+ }
+@@ -435,10 +473,11 @@ function interpolateStringMessage(encodedMsg, options) {
+ * Interpolation router function for all {@link StringFormat} types
+ */
+ function interpolateMessage({ source, target, options, sourceLocale }) {
+-	if (target != null) return routeInterpolation(target, {
+-		$_fallback: source,
+-		...options
+-	});
++	if (target != null) {
++		const copy = copyOptionsPreservingLazyHash(options);
++		if (!("$_fallback" in copy)) copy.$_fallback = source;
++		return routeInterpolation(target, copy);
++	}
+ 	return routeInterpolation(source, getSourceOptions(options, sourceLocale));
+ }
+ /**
+@@ -453,11 +492,10 @@ function routeInterpolation(content, options) {
+ 	}
+ }
+ function getSourceOptions(options, sourceLocale) {
+-	if (!sourceLocale) return options;
+-	return {
+-		...options,
+-		$locale: sourceLocale
+-	};
++	if (!sourceLocale || options.$locale === sourceLocale) return options;
++	const copy = copyOptionsPreservingLazyHash(options);
++	copy.$locale = sourceLocale;
++	return copy;
+ }
+ //#endregion
+ //#region src/translation-functions/internal/helpers.ts
+@@ -530,11 +568,10 @@ async function prefetchStringContentWithRuntimeFallback(locale, content, options
+ * Add the default format to caller-provided lookup options.
+ */
+ function createLookupOptions(locale, options, defaultFormat) {
+-	return {
+-		...options,
+-		$format: options.$format ?? defaultFormat,
+-		$locale: locale
+-	};
++	const copy = copyOptionsPreservingLazyHash(options);
++	copy.$format = options.$format ?? defaultFormat;
++	copy.$locale = locale;
++	return copy;
+ }
+ //#endregion
+ //#region src/condition-store/createConditionStoreSingleton.ts
+@@ -637,16 +674,23 @@ function resolveCanonicalLocale$1(locale) {
  /**
  * Hash a message string
  */
@@ -215,10 +636,33 @@ index 48cc2687aec4b8ba06db2295bec60e95dfaf624f..6ef33946756844b79ffbe57af9eeb7cd
  //#endregion
  //#region src/helpers/versionId.ts
 diff --git a/dist/versionId-WIgaTRdx.cjs b/dist/versionId-WIgaTRdx.cjs
-index 6626b2916861acaf5c2094f88e730feaebacd188..a38f607931b69194b347636c6d640b78d471c344 100644
+index 6626b29..ff671ad 100644
 --- a/dist/versionId-WIgaTRdx.cjs
 +++ b/dist/versionId-WIgaTRdx.cjs
-@@ -398,9 +398,32 @@ function formatMessage(encodedMsg, variables, locales, dataFormat) {
+@@ -359,7 +359,21 @@ function initializeI18nConfig(params = {}) {
+ * TODO: next major version, options should be Record<string, string>
+ */
+ function extractVariables(options) {
+-	return Object.fromEntries(Object.entries(options).filter(([key]) => key !== "$id" && key !== "$context" && key !== "$maxChars" && key !== "$hash" && key !== "$_hash" && key !== "$_source" && key !== "$_fallback" && key !== "$format" && key !== "$locale" && key !== "$requiresReview"));
++	const result = {};
++	for (const key of Object.keys(options)) {
++		if (key !== "$id" && key !== "$context" && key !== "$maxChars" && key !== "$hash" && key !== "$_hash" && key !== "$_source" && key !== "$_fallback" && key !== "$format" && key !== "$locale" && key !== "$requiresReview") result[key] = options[key];
++	}
++	return result;
++}
++function copyOptionsPreservingLazyHash(options) {
++	const hashDesc = options != null ? Object.getOwnPropertyDescriptor(options, "$_hash") : void 0;
++	if (hashDesc && typeof hashDesc.get === "function") {
++		const copy = {};
++		for (const key of Object.keys(options)) if (key !== "$_hash") copy[key] = options[key];
++		Object.defineProperty(copy, "$_hash", hashDesc);
++		return copy;
++	}
++	return { ...options };
+ }
+ //#endregion
+ //#region src/translation-functions/utils/messages.ts
+@@ -398,9 +412,32 @@ function formatMessage(encodedMsg, variables, locales, dataFormat) {
  * @param {TranslationOptions} options - The options to interpolate.
  * @returns {string} - The interpolated message.
  */
@@ -251,7 +695,71 @@ index 6626b2916861acaf5c2094f88e730feaebacd188..a38f607931b69194b347636c6d640b78
  	const variables = extractVariables(options);
  	try {
  		const declaredVars = (0, generaltranslation_internal.extractVars)(source || "");
-@@ -637,16 +660,23 @@ function resolveCanonicalLocale(locale) {
+@@ -411,10 +448,11 @@ function interpolateIcuMessage(encodedMsg, options) {
+ 		}, options.$locale, options.$format), { maxChars: options.$maxChars });
+ 	} catch {
+ 		logger_default.warn(createInterpolationFailureMessage(encodedMsg));
+-		if (options.$_fallback != null) return interpolateIcuMessage(options.$_fallback, {
+-			...options,
+-			$_fallback: void 0
+-		});
++		if (options.$_fallback != null) {
++			const fallbackOptions = copyOptionsPreservingLazyHash(options);
++			fallbackOptions.$_fallback = void 0;
++			return interpolateIcuMessage(options.$_fallback, fallbackOptions);
++		}
+ 		return (0, _generaltranslation_format.formatCutoff)(encodedMsg, { maxChars: options.$maxChars });
+ 	}
+ }
+@@ -435,10 +473,11 @@ function interpolateStringMessage(encodedMsg, options) {
+ * Interpolation router function for all {@link StringFormat} types
+ */
+ function interpolateMessage({ source, target, options, sourceLocale }) {
+-	if (target != null) return routeInterpolation(target, {
+-		$_fallback: source,
+-		...options
+-	});
++	if (target != null) {
++		const copy = copyOptionsPreservingLazyHash(options);
++		if (!("$_fallback" in copy)) copy.$_fallback = source;
++		return routeInterpolation(target, copy);
++	}
+ 	return routeInterpolation(source, getSourceOptions(options, sourceLocale));
+ }
+ /**
+@@ -453,11 +492,10 @@ function routeInterpolation(content, options) {
+ 	}
+ }
+ function getSourceOptions(options, sourceLocale) {
+-	if (!sourceLocale) return options;
+-	return {
+-		...options,
+-		$locale: sourceLocale
+-	};
++	if (!sourceLocale || options.$locale === sourceLocale) return options;
++	const copy = copyOptionsPreservingLazyHash(options);
++	copy.$locale = sourceLocale;
++	return copy;
+ }
+ //#endregion
+ //#region src/translation-functions/internal/helpers.ts
+@@ -530,11 +568,10 @@ async function prefetchStringContentWithRuntimeFallback(locale, content, options
+ * Add the default format to caller-provided lookup options.
+ */
+ function createLookupOptions(locale, options, defaultFormat) {
+-	return {
+-		...options,
+-		$format: options.$format ?? defaultFormat,
+-		$locale: locale
+-	};
++	const copy = copyOptionsPreservingLazyHash(options);
++	copy.$format = options.$format ?? defaultFormat;
++	copy.$locale = locale;
++	return copy;
+ }
+ //#endregion
+ //#region src/condition-store/createConditionStoreSingleton.ts
+@@ -637,16 +674,23 @@ function resolveCanonicalLocale(locale) {
  /**
  * Hash a message string
  */

@@ -14,7 +14,7 @@ import { markPerfProbe } from "../connection/app-state-wakeups";
 import * as Dpop from "../features/cloud/dpop";
 import * as ManagedRelayLayer from "../features/cloud/managedRelayLayer";
 import { resolveCloudPublicConfig } from "../features/cloud/publicConfig";
-import { onPostSplashReady } from "../features/home/home-launch-splash";
+import { onPostLaunchIdleReady } from "../features/home/home-launch-splash";
 import * as Tracing from "../features/observability/tracing";
 import * as NativeWebSocket from "../native/nativeWebSocket";
 import * as Persistence from "../persistence/layer";
@@ -29,8 +29,8 @@ function configuredRelayUrl(): string {
 
 const layerHttpClient = layerRemoteHttpClient(fetch);
 
-// Builds Tracing.layer (OTLP batcher + diagnostics preference read) only after splash hides so
-// runtime initialization stays synchronous and zero OTLP modules evaluate pre-splash.
+// Builds Tracing.layer (OTLP batcher + diagnostics preference read) only after post-live idle so
+// runtime initialization and initial WS sync stay free of OTLP setup work.
 const layerDeferredTracing: Layer.Layer<never, never, HttpClient.HttpClient> = Layer.effect(
   RelayClientTracer,
   Effect.gen(function* () {
@@ -42,7 +42,7 @@ const layerDeferredTracing: Layer.Layer<never, never, HttpClient.HttpClient> = L
 
     yield* Effect.acquireRelease(
       Effect.sync(() =>
-        onPostSplashReady(() => {
+        onPostLaunchIdleReady(() => {
           if (disposed || Option.isNone(httpClient)) return;
           void runPromise(
             Layer.buildWithScope(

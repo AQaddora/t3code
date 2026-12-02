@@ -198,10 +198,12 @@ describe("client_boot_snapshot", () => {
       "item-1": 84,
     });
 
-    // Debounced write also works on timer expiry.
+    // Debounced write also works on timer expiry without flushing prematurely during cold boot.
     updateBootSnapshot({ hasQueuedOutbox: true });
     expect(runSync).toHaveBeenCalledTimes(1);
-    vi.advanceTimersByTime(250);
+    vi.advanceTimersByTime(1_499);
+    expect(runSync).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
     expect(runSync).toHaveBeenCalledTimes(2);
 
     // Clear removes both memory cache and SQLite row.

@@ -1,4 +1,12 @@
-import { createContext, startTransition, use, useCallback, useMemo, type ReactNode } from "react";
+import {
+  createContext,
+  startTransition,
+  use,
+  useCallback,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import { AppState, Appearance, Platform, useColorScheme } from "react-native";
 
 import { manufacturer } from "expo-device";
@@ -7,7 +15,8 @@ import {
   type AndroidNavigationStyle,
 } from "../../../lib/androidNavigationStyle";
 
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { Atom, AsyncResult } from "effect/reactivity";
 
 import { Uniwind } from "uniwind";
@@ -28,8 +37,10 @@ import {
 } from "../../../lib/fontFamilies";
 import { appAtomRegistry } from "../../../state/atom-registry";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../../state/preferences";
-import { useAtomCommand } from "../../../state/use-atom-command";
-import type { Preferences } from "../../../persistence/mobile-preferences";
+import {
+  readInitialPreferencesSync,
+  type Preferences,
+} from "../../../persistence/mobile-preferences";
 import {
   isSystemColorsAvailable,
   readSystemColorPalettes,
@@ -96,11 +107,15 @@ interface AppearancePreferencesContextValue extends AppearancePreferencesState {
 }
 
 const AppearancePreferencesContext = createContext<AppearancePreferencesState | null>(null);
+const AppearancePreferencesReadyContext = createContext<boolean | null>(null);
 const AppearancePreferencesWithReadyContext =
   createContext<AppearancePreferencesContextValue | null>(null);
 
-function storedPreferencesOf<E>(result: AsyncResult.AsyncResult<Preferences, E>) {
-  return AsyncResult.isSuccess(result) ? result.value : null;
+function storedPreferencesOf<E>(
+  result: AsyncResult.AsyncResult<Preferences, E>,
+  fallback: Preferences | null = readInitialPreferencesSync(),
+) {
+  return AsyncResult.isSuccess(result) ? result.value : fallback;
 }
 
 const systemColorSchemeAtom = Atom.make((get): MobileThemeAppearance => {
@@ -297,11 +312,20 @@ export function installAppearanceRuntime(): () => void {
 
 export function AppearancePreferencesProvider(props: { readonly children: ReactNode }) {
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
-  const savePreferences = useAtomCommand(saveMobilePreferences);
+  const [bootPreferences] = useState(() => readInitialPreferencesSync());
+  const registry = use(RegistryContext);
+  const savePreferences = useCallback(
+    (patch: Partial<Preferences>) =>
+      runAtomCommand(registry, saveMobilePreferences, patch, {
+        label: saveMobilePreferences.label,
+        reportFailure: true,
+        reportDefect: true,
+      }),
+    [registry],
+  );
   const systemColorScheme = useColorScheme() === "dark" ? "dark" : "light";
-  const storedPreferences = AsyncResult.isSuccess(preferencesResult)
-    ? preferencesResult.value
-    : null;
+  const hasLoadedPreferences = AsyncResult.isSuccess(preferencesResult);
+  const storedPreferences = hasLoadedPreferences ? preferencesResult.value : bootPreferences;
   const preferences = useMemo(
     () => resolveAppearancePreferences(storedPreferences),
     [storedPreferences],
@@ -331,7 +355,9 @@ export function AppearancePreferencesProvider(props: { readonly children: ReactN
     () => resolveAppearance({ baseFontSize, codeFontSize, codeWordBreak, terminalFontSize }),
     [baseFontSize, codeFontSize, codeWordBreak, terminalFontSize],
   );
-  const isReady = AsyncResult.isSuccess(preferencesResult);
+  // When the boot snapshot hydrated appearance preferences synchronously on Frame 1, treat
+  // appearance as ready immediately so resolving stored preferences does not flip context identity.
+  const isReady = hasLoadedPreferences || bootPreferences !== null;
   const updatePreferences = useCallback(
     (patch: Partial<Preferences>) => {
       startTransition(() => {
@@ -541,12 +567,24 @@ export function AppearancePreferencesProvider(props: { readonly children: ReactN
   );
 
   return (
-    <AppearancePreferencesContext.Provider value={preferencesValue}>
-      <AppearancePreferencesWithReadyContext.Provider value={valueWithReady}>
-        {props.children}
-      </AppearancePreferencesWithReadyContext.Provider>
-    </AppearancePreferencesContext.Provider>
+    <AppearancePreferencesReadyContext.Provider value={isReady}>
+      <AppearancePreferencesContext.Provider value={preferencesValue}>
+        <AppearancePreferencesWithReadyContext.Provider value={valueWithReady}>
+          {props.children}
+        </AppearancePreferencesWithReadyContext.Provider>
+      </AppearancePreferencesContext.Provider>
+    </AppearancePreferencesReadyContext.Provider>
   );
+}
+
+export function useAppearancePreferencesReady(): boolean {
+  const ready = use(AppearancePreferencesReadyContext);
+  if (ready === null) {
+    throw new Error(
+      "useAppearancePreferencesReady must be used within AppearancePreferencesProvider",
+    );
+  }
+  return ready;
 }
 
 export function useAppearancePreferences(): AppearancePreferencesContextValue {

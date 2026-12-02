@@ -6,6 +6,8 @@ import { appAtomRegistry } from "../../state/atom-registry";
 // Safety net so deferred services still start even in environments where the native splash
 // coordinator is not mounted or fails to hide.
 const POST_SPLASH_FALLBACK_MS = 2_000;
+// Secondary safety net for purely background post-live services if App never mounts its trigger.
+const POST_LAUNCH_IDLE_FALLBACK_MS = 3_500;
 
 /**
  * Whether the launch splash still waits for Home's list. A list holds the splash while it
@@ -209,6 +211,28 @@ export const subscribePostSplashReady = postSplashGate.subscribe;
 
 export function usePostSplashReady(): boolean {
   return useSyncExternalStore(postSplashGate.subscribe, postSplashGate.isReady);
+}
+
+/**
+ * Flips true once launch has reached live idle (or after a short fallback), keeping non-UI
+ * background coordinators off the WebSocket handshake and initial sync path.
+ */
+export const postLaunchIdleReadyAtom = Atom.make(false).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("mobile:post-launch-idle-ready"),
+);
+
+const postLaunchIdleGate = createPostSplashGate({
+  fallbackDelayMs: POST_LAUNCH_IDLE_FALLBACK_MS,
+  onReady: () => appAtomRegistry.set(postLaunchIdleReadyAtom, true),
+});
+
+export const isPostLaunchIdleReady = postLaunchIdleGate.isReady;
+export const markPostLaunchIdleReady = postLaunchIdleGate.markReady;
+export const onPostLaunchIdleReady = postLaunchIdleGate.onReady;
+
+export function usePostLaunchIdleReady(): boolean {
+  return useSyncExternalStore(postLaunchIdleGate.subscribe, postLaunchIdleGate.isReady);
 }
 
 /**

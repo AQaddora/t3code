@@ -1,5 +1,4 @@
 import { Connection, EnvironmentRegistry } from "@t3tools/client-runtime/connection";
-import { Persistence } from "@t3tools/client-runtime/platform";
 import type { PullRequestDiffLoader } from "@t3tools/client-runtime/state/pull-requests";
 import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
 import {
@@ -14,7 +13,7 @@ import { HttpClient } from "effect/http";
 import { Atom } from "effect/reactivity";
 import { Platform } from "react-native";
 
-import { onPostSplashReady } from "../features/home/home-launch-splash";
+import { onPostLaunchIdleReady } from "../features/home/home-launch-splash";
 import type { FoundationHotModule } from "../lib/foundation-fast-refresh";
 import { hotSwappableAtomRuntime } from "../lib/hot-swappable-atom-runtime";
 import * as Runtime from "../lib/runtime";
@@ -71,8 +70,8 @@ const layerSnapshotLoader = Layer.mergeAll(
   ThreadHistoryController.layer,
 );
 
-// Starts BackgroundActivity.layerReporter only once the splash screen hides, keeping its
-// AppState listener, registry subscription, and periodic reporter off the cold-start critical path.
+// Starts BackgroundActivity.layerReporter only once launch reaches post-live idle, keeping its
+// AppState listener, registry subscription, and periodic reporter off the WS handshake and sync path.
 const layerPostSplashBackgroundActivityReporter = Layer.effectDiscard(
   Effect.gen(function* () {
     const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
@@ -83,7 +82,7 @@ const layerPostSplashBackgroundActivityReporter = Layer.effectDiscard(
 
     yield* Effect.acquireRelease(
       Effect.sync(() =>
-        onPostSplashReady(() => {
+        onPostLaunchIdleReady(() => {
           if (disposed) return;
           void runPromise(
             Layer.buildWithScope(
@@ -123,25 +122,22 @@ type ConnectionLayerSource =
   | typeof layerPostSplashBackgroundActivityReporter
   | typeof layerFirstRequestQueuedMark;
 
-const layerMobileSyncRefs = Layer.mergeAll(
-  Layer.succeed(EnvironmentRegistry.LastConnectedRoutes, {
-    get: Effect.fn("EnvironmentRegistry.LastConnectedRoutes.get")((environmentId) =>
-      Effect.sync(() => readBootSnapshotSync()?.lastConnectedRoutes?.[environmentId]),
-    ),
-    remember: Effect.fn("EnvironmentRegistry.LastConnectedRoutes.remember")(
-      (environmentId, routeId) =>
-        Effect.sync(() => {
-          if (readBootSnapshotSync()?.lastConnectedRoutes?.[environmentId] === routeId) return;
-          updateBootSnapshot({
-            lastConnectedRoutes: {
-              [environmentId]: routeId,
-            },
-          });
-        }),
-    ),
-  }),
-  Layer.succeed(Persistence.FirstCacheSaveDelay, "3 seconds"),
-);
+const layerMobileSyncRefs = Layer.succeed(EnvironmentRegistry.LastConnectedRoutes, {
+  get: Effect.fn("EnvironmentRegistry.LastConnectedRoutes.get")((environmentId) =>
+    Effect.sync(() => readBootSnapshotSync()?.lastConnectedRoutes?.[environmentId]),
+  ),
+  remember: Effect.fn("EnvironmentRegistry.LastConnectedRoutes.remember")(
+    (environmentId, routeId) =>
+      Effect.sync(() => {
+        if (readBootSnapshotSync()?.lastConnectedRoutes?.[environmentId] === routeId) return;
+        updateBootSnapshot({
+          lastConnectedRoutes: {
+            [environmentId]: routeId,
+          },
+        });
+      }),
+  ),
+});
 
 const layerProvidedClientConnection = layerSnapshotLoader.pipe(
   Layer.provideMerge(

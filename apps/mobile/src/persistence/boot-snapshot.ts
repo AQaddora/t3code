@@ -10,7 +10,7 @@ import type { WorkspaceSelections } from "./mobile-preferences";
 
 export const BOOT_SNAPSHOT_SCHEMA_VERSION = 1;
 
-const WRITE_DEBOUNCE_MS = 250;
+const WRITE_DEBOUNCE_MS = 1_500;
 const MAX_HOME_PREVIEW_ROWS = 20;
 const MAX_FAVICON_DATA_URI_CHARS = 4_096;
 const MAX_THREAD_ROW_HEIGHT_BUCKETS = 8;

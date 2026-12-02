@@ -3,6 +3,9 @@ import { expect, it, vi } from "vite-plus/test";
 import {
   createLaunchSplashHomeRows,
   createPostSplashGate,
+  isPostLaunchIdleReady,
+  markPostLaunchIdleReady,
+  onPostLaunchIdleReady,
   splashCanHide,
 } from "./home-launch-splash";
 
@@ -137,4 +140,17 @@ it("post-splash gate flips immediately on markReady and fires fallback timer if 
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("post-launch idle gate notifies subscribers once markPostLaunchIdleReady runs", () => {
+  const listener = vi.fn();
+  const cancel = onPostLaunchIdleReady(listener);
+  expect(isPostLaunchIdleReady()).toBe(false);
+  expect(listener).not.toHaveBeenCalled();
+
+  markPostLaunchIdleReady();
+  expect(isPostLaunchIdleReady()).toBe(true);
+  expect(listener).toHaveBeenCalledTimes(1);
+
+  cancel();
 });

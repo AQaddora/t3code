@@ -1,4 +1,5 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
 import {
   CommonActions,
   NavigationContainer,
@@ -10,6 +11,7 @@ import {
 } from "@react-navigation/native";
 import { DEFAULT_HOSTED_APP_URL } from "@t3tools/shared/connectAuth";
 import { pipe } from "effect/Function";
+import { Atom } from "effect/reactivity";
 import { requireNativeModule } from "expo";
 import * as Linking from "expo-linking";
 import * as SplashScreen from "expo-splash-screen";
@@ -29,6 +31,7 @@ import {
 import * as Dialog from "./components/ui/Dialog";
 import { OverlayPortalHost } from "./components/ui/OverlayPortal";
 import { markPerfProbe } from "./connection/app-state-wakeups";
+import { environmentCatalog } from "./connection/catalog";
 import {
   installAgentNotificationNavigation,
   setAgentNotificationPathname,
@@ -43,10 +46,13 @@ import {
 import { perfProbe } from "./features/development/perf-probe-hooks";
 import { connectHomeFirstPaintSignal } from "./features/home/home-first-paint-gate";
 import {
+  isPostLaunchIdleReady,
   isPostSplashReady,
   launchSplashHomeRowsPending,
   markLaunchNonHomeRoutePainted,
+  markPostLaunchIdleReady,
   markPostSplashReady,
+  onPostLaunchIdleReady,
   onPostSplashReady,
   settleLaunchSplashHomeRows,
   splashCanHide,
@@ -54,7 +60,7 @@ import {
   useLaunchNonHomeRoutePainted,
   useLaunchSplashHomeBootSnapshotRowsRendered,
   useLaunchSplashHomeRowsPending,
-  usePostSplashReady,
+  usePostLaunchIdleReady,
 } from "./features/home/home-launch-splash";
 import { workspaceDetailLinkAction } from "./features/layout/workspace/workspace-detail-selection";
 import {
@@ -77,6 +83,7 @@ import {
   AppearancePreferencesProvider,
   installAppearanceRuntime,
   useAppearancePreferences,
+  useAppearancePreferencesReady,
 } from "./features/settings/appearance/AppearancePreferencesProvider";
 import { takeScheduledTaskNewLink } from "./features/settings/scheduled-task-editor-state";
 import {
@@ -111,7 +118,7 @@ import { useNativeWorkspaceColumnsReady } from "./native/NativeWorkspaceColumns"
 import { NativeLayoutMetricsProvider } from "./native/native-layout-metrics";
 import { readBootSnapshotSync } from "./persistence/boot-snapshot";
 import { appAtomRegistry } from "./state/atom-registry";
-import { shellCachesReadAtom } from "./state/shell";
+import { environmentShell, shellCachesReadAtom } from "./state/shell";
 
 import "../global.css";
 
@@ -224,6 +231,80 @@ function handleNavigationReady(): void {
 
 declare const module: { readonly hot?: FoundationHotModule } | undefined;
 
+const POST_LAUNCH_IDLE_AFTER_LIVE_MS = 50;
+const POST_LAUNCH_IDLE_FALLBACK_MS = 1_500;
+
+const anyEnvironmentShellLiveAtom = Atom.make((get) => {
+  const catalog = get(environmentCatalog.catalogValueAtom);
+  if (!catalog.isReady) return false;
+  for (const environmentId of enabledEnvironmentIds(catalog)) {
+    if (get(environmentShell.stateValueAtom(environmentId)).status === "live") {
+      return true;
+    }
+  }
+  return false;
+}).pipe(Atom.withLabel("mobile:any-environment-shell-live"));
+
+function installPostLaunchIdleTrigger(): () => void {
+  let disposed = false;
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let paintTimer: ReturnType<typeof setTimeout> | null = null;
+  let unsubscribeShell: (() => void) | null = null;
+
+  const cleanup = () => {
+    if (fallbackTimer !== null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (paintTimer !== null) {
+      clearTimeout(paintTimer);
+      paintTimer = null;
+    }
+    unsubscribeShell?.();
+    unsubscribeShell = null;
+  };
+
+  const cancelPostSplash = onPostSplashReady(() => {
+    if (disposed || isPostLaunchIdleReady()) return;
+    fallbackTimer = setTimeout(() => {
+      fallbackTimer = null;
+      cleanup();
+      if (!disposed) markPostLaunchIdleReady();
+    }, POST_LAUNCH_IDLE_FALLBACK_MS);
+
+    let liveSeen = false;
+    const onLiveChange = (isLive: boolean) => {
+      if (!isLive || liveSeen || disposed) return;
+      liveSeen = true;
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      unsubscribeShell?.();
+      unsubscribeShell = null;
+      paintTimer = setTimeout(() => {
+        paintTimer = null;
+        if (!disposed) markPostLaunchIdleReady();
+      }, POST_LAUNCH_IDLE_AFTER_LIVE_MS);
+    };
+
+    const unsubscribe = appAtomRegistry.subscribe(anyEnvironmentShellLiveAtom, onLiveChange, {
+      immediate: true,
+    });
+    if (liveSeen || disposed) {
+      unsubscribe();
+    } else {
+      unsubscribeShell = unsubscribe;
+    }
+  });
+
+  return () => {
+    disposed = true;
+    cancelPostSplash();
+    cleanup();
+  };
+}
+
 const outboxNeededAtBoot = readBootSnapshotSync()?.hasQueuedOutbox === true;
 const appServiceDisposers: Array<() => void> = [
   installAppearanceRuntime(),
@@ -235,7 +316,9 @@ const appServiceDisposers: Array<() => void> = [
     subscribe: subscribePostSplashReady,
     mode: "idle",
   }),
-  onPostSplashReady(() => {
+  installPostLaunchIdleTrigger(),
+  onPostLaunchIdleReady(() => {
+    installDeferredAppServices();
     const { reconcileMobilePreferencesFallback } =
       require("./state/preferences") as typeof import("./state/preferences");
     void reconcileMobilePreferencesFallback();
@@ -272,7 +355,7 @@ function installDeferredAppServices(): void {
 const SPLASH_WAIT_MS = 1_500;
 
 function SplashScreenCoordinator() {
-  const { isReady } = useAppearancePreferences();
+  const preferencesReady = useAppearancePreferencesReady();
   const shellCachesRead = useAtomValue(shellCachesReadAtom);
   const homeRowsPending = useLaunchSplashHomeRowsPending();
   const homeBootSnapshotRowsRendered = useLaunchSplashHomeBootSnapshotRowsRendered();
@@ -291,7 +374,7 @@ function SplashScreenCoordinator() {
   useEffect(() => {
     const bootSnapshotReady = homeBootSnapshotRowsRendered || nonHomeRoutePainted;
     const canHide = splashCanHide({
-      preferencesReady: isReady,
+      preferencesReady,
       shellCachesRead,
       // Home holds the splash in a layout effect of the commit that gives it rows. That can be
       // this commit, after this render read the store.
@@ -306,12 +389,11 @@ function SplashScreenCoordinator() {
     perfProbe?.mark("splash-hidden");
     void SplashScreen.hide();
     markPostSplashReady();
-    setTimeout(installDeferredAppServices, 0);
   }, [
     homeBootSnapshotRowsRendered,
     homeRowsPending,
-    isReady,
     nonHomeRoutePainted,
+    preferencesReady,
     shellCachesRead,
     waitEnded,
     workspaceColumnsReady,
@@ -321,7 +403,7 @@ function SplashScreenCoordinator() {
 }
 
 function PostSplashCoordinators() {
-  const ready = usePostSplashReady();
+  const ready = usePostLaunchIdleReady();
   if (!ready) return null;
   const { SubscriptionUsageCoordinator } =
     require("./widgets/SubscriptionUsageCoordinator") as typeof import("./widgets/SubscriptionUsageCoordinator");
@@ -336,7 +418,7 @@ function PostSplashCoordinators() {
 }
 
 function PostSplashNativeRasterizer() {
-  const ready = usePostSplashReady();
+  const ready = usePostLaunchIdleReady();
   if (!ready) return null;
   const { ProjectChipIconRasterizer } =
     require("./native/ProjectChipIconImages") as typeof import("./native/ProjectChipIconImages");
