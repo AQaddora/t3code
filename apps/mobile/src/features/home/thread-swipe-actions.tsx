@@ -308,7 +308,10 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
     [props.resetKey, props.threadKey],
   );
   const contentRef = useRef(content);
-  const [actionsFor, setActionsFor] = useState<typeof content | null>(null);
+  const [actionsFor, setActionsFor] = useState<{
+    readonly content: typeof content;
+    readonly rowHeight: number;
+  } | null>(null);
   const [isDismissing, setIsDismissing] = useState(false);
   const [collapsedInList, setCollapsedInList] = useState(false);
   const dismissing = useSharedValue(false);
@@ -490,9 +493,11 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
     [content],
   );
   const { dormant, onSwipeableWillOpen, backgroundColor, containerStyle } = props;
+  // A shared value write from JS schedules UI work even when the dimension is unchanged.
+  const lastLayout = useRef({ height: 0, width: props.fullSwipeWidth });
   const handleWillOpen = useCallback(() => {
     if (!dormant && !dismissalRef.current && swipeableRef.current) {
-      setActionsFor(content);
+      setActionsFor({ content, rowHeight: lastLayout.current.height });
       onSwipeableWillOpen?.(swipeableRef.current);
     }
   }, [content, dormant, onSwipeableWillOpen]);
@@ -502,23 +507,28 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
   }, [onSwipeableClose]);
   const { fontScale } = useWindowDimensions();
   const fullActionsHeight = fullActionStackHeight(useScaledTextRole("micro").lineHeight, fontScale);
-  const [measuredRowHeight, setMeasuredRowHeight] = useState(0);
-  // A shared value write from JS schedules UI work even when the dimension is unchanged.
-  const lastLayout = useRef({ height: 0, width: props.fullSwipeWidth });
   const onRowLayout = useCallback(
     ({ nativeEvent: { layout } }: LayoutChangeEvent) => {
       if (layout.height !== lastLayout.current.height) {
         rowHeight.set(layout.height);
-        setMeasuredRowHeight(layout.height);
+        // Only update React state if this row's swipe actions are currently open.
+        setActionsFor((current) =>
+          current === null || current.rowHeight === layout.height
+            ? current
+            : { ...current, rowHeight: layout.height },
+        );
       }
       if (layout.width !== lastLayout.current.width) rowWidth.set(layout.width);
       lastLayout.current = layout;
     },
     [rowHeight, rowWidth],
   );
+  const activeActions = actionsFor?.content === content ? actionsFor : null;
   const compactActions =
     props.compactActions === true ||
-    (measuredRowHeight > 0 && measuredRowHeight < fullActionsHeight);
+    (activeActions !== null &&
+      activeActions.rowHeight > 0 &&
+      activeActions.rowHeight < fullActionsHeight);
   const { secondaryAction, threadTitle } = props;
   const actionSlotStyle = useMemo(
     () => ({ width: actionsWidth, height: "100%" as const }),
@@ -533,7 +543,7 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
     // RNGH measures the slot when the pan activates, before JS receives the start-drag event.
     return (
       <View style={actionSlotStyle}>
-        {actionsFor === content && (
+        {activeActions !== null && (
           <SwipeActionSlot
             actionOpacity={actionOpacity}
             activeTranslationRef={activeTranslationRef}
@@ -542,7 +552,7 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
             <ThreadSwipeActions
               backgroundColor={backgroundColor}
               compact={compactActions}
-              rowHeight={measuredRowHeight}
+              rowHeight={activeActions.rowHeight}
               fullSwipeAction={fullSwipeAction}
               fullSwipeThreshold={fullSwipeThreshold}
               onFullSwipeArmedChange={handleFullSwipeArmedChange}

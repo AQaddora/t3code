@@ -33,7 +33,6 @@ import {
   useWindowDimensions,
   View,
   type ScrollViewProps,
-  type GestureResponderEvent,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from "react-native";
@@ -71,7 +70,10 @@ import { useThreadJumpShortcuts } from "../keyboard/threadKeyboardShortcuts";
 import { usePendingThreadOrder } from "../../state/thread-order";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
 import { threadRowPermissionsAtom } from "../../state/thread-row-permissions-atom";
-import { DEFAULT_THREAD_ROW_PERMISSIONS } from "../../state/thread-row-permissions";
+import {
+  DEFAULT_THREAD_ROW_PERMISSIONS,
+  type ThreadRowPermissions,
+} from "../../state/thread-row-permissions";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import { useQueuedThreadKeys } from "../../state/use-thread-outbox";
 import { useThreadRowLayout } from "../threads/thread-row-layout";
@@ -97,10 +99,16 @@ import type { HomeListFilterMenuEnvironment } from "./home-list-filter-menu";
 import {
   buildHomeProjectScopes,
   findHomeProjectScope,
+  type HomeProjectScope,
   type HomeProjectSortOrder,
   sortHomeProjectScopes,
 } from "./homeThreadList";
-import { createSwipeRowActivation } from "./swipe-row-activation";
+import {
+  HomeFirstPaintReadyContext,
+  markHomeFirstPaintReady,
+  scheduleHomeFirstPaintReady,
+  useHomeFirstPaintReady,
+} from "./home-first-paint-gate";
 import { SwipeableScrollGateProvider, useSwipeableScrollGate } from "./thread-swipe-actions";
 import { useFabScroll } from "./FabScrollContext";
 import { holdLaunchSplashForHomeRows, settleLaunchSplashHomeRows } from "./home-launch-splash";
@@ -127,6 +135,8 @@ interface HomeScreenProps {
   readonly selectedProjectKey: string | null;
   readonly projectSortOrder: HomeProjectSortOrder;
   readonly projectGroupingMode: SidebarProjectGroupingMode;
+  readonly projectScopes?: ReadonlyArray<HomeProjectScope>;
+  readonly projectFilterOptions?: ReadonlyArray<{ readonly key: string; readonly label: string }>;
   readonly onSearchQueryChange: (query: string) => void;
   readonly onEnvironmentChange: (environmentId: EnvironmentId | null) => void;
   readonly onProjectChange: (projectKey: string | null) => void;
@@ -162,10 +172,11 @@ interface HomeScreenProps {
 }
 
 const ESTIMATED_THREAD_LIST_V2_ROW_HEIGHT = 72;
-// Rows away from the viewport skip their swipe actions (see
-// swipe-row-activation), so render further ahead: a fast fling then reaches
-// rows that are already built instead of rows still being rebuilt.
+const THREAD_LIST_V2_INITIAL_DRAW_DISTANCE = 150;
 const THREAD_LIST_V2_DRAW_DISTANCE = 1_000;
+const FIRST_PAINT_SAFETY_TIMEOUT_MS = 500;
+const EMPTY_ENVIRONMENT_LABELS: ReadonlyMap<string, string | null> = new Map();
+const EMPTY_ROW_PERMISSIONS: ReadonlyMap<EnvironmentId, ThreadRowPermissions> = new Map();
 
 function HomeTopContentSpacer() {
   return <View className="h-4" />;
@@ -231,7 +242,8 @@ export function HomeScreen(props: HomeScreenProps) {
     ? (columnMetrics ?? screenMetrics)?.safeArea
     : undefined;
   // Wide Android lists need reading-width gutters to clear edges and camera cutouts.
-  const { width: windowWidth } = useWindowDimensions();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const firstPaintReady = useHomeFirstPaintReady();
   const androidListGutter =
     Platform.OS === "android"
       ? deriveCenteredContentHorizontalPadding({
@@ -292,18 +304,6 @@ export function HomeScreen(props: HomeScreenProps) {
       animated: false,
     });
   });
-  const swipeRowActivation = createSwipeRowActivation();
-  const activateVisibleRows = (rows: ReadonlyArray<ThreadListV2ListItem>) => {
-    const state = listRef.current?.getState();
-    if (state === undefined || !(state.end >= 0)) return;
-    swipeRowActivation.activate(
-      rows.slice(Math.max(0, state.start - 2), state.end + 3).map((row) => row.key),
-    );
-  };
-  // Status-bar, accessibility and programmatic scrolls bypass the gate; activate visible rows after settling.
-  const activationTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the row activation timer on unmount
-  useEffect(() => () => clearTimeout(activationTimerRef.current), []);
   const handleListScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     onFabScroll?.(event);
     if (workspace)
@@ -311,45 +311,79 @@ export function HomeScreen(props: HomeScreenProps) {
         "threads",
         Math.max(0, event.nativeEvent.contentOffset.y + contentTopInset),
       );
-    clearTimeout(activationTimerRef.current);
-    activationTimerRef.current = setTimeout(
-      () => activateVisibleRows(listRef.current?.getState().data ?? []),
-      200,
-    );
-  };
-  const trackListTouches = (event: GestureResponderEvent, started: boolean) => {
-    const { changedTouches, touches } = event.nativeEvent;
-    swipeRowActivation.trackTouches(
-      started ? changedTouches.map((touch) => String(touch.identifier)) : [],
-      touches.map((touch) => String(touch.identifier)),
-    );
   };
   const { swipeEnabled, scrollGateHandlers } = useSwipeableScrollGate({
     onScroll: handleListScroll,
     onScrollBeginDrag: handleScrollBeginDrag,
   });
 
-  const { projects, selectedEnvironmentId, projectGroupingMode } = props;
-  const projectScopes = useMemo(
+  const {
+    projects,
+    selectedEnvironmentId,
+    projectGroupingMode,
+    projectScopes: providedProjectScopes,
+    projectFilterOptions: providedProjectFilterOptions,
+  } = props;
+  const computedProjectScopes = useMemo(
     () =>
-      buildHomeProjectScopes(
-        {
-          projects,
-          environmentId: selectedEnvironmentId,
-          projectGroupingMode,
-        },
-        m,
-      ),
-    [projects, selectedEnvironmentId, projectGroupingMode, m],
+      providedProjectScopes !== undefined
+        ? providedProjectScopes
+        : buildHomeProjectScopes(
+            {
+              projects,
+              environmentId: selectedEnvironmentId,
+              projectGroupingMode,
+            },
+            m,
+          ),
+    [providedProjectScopes, projects, selectedEnvironmentId, projectGroupingMode, m],
+  );
+  const projectScopes = providedProjectScopes ?? computedProjectScopes;
+  const projectFilterOptions = useMemo(
+    () =>
+      providedProjectFilterOptions !== undefined
+        ? providedProjectFilterOptions
+        : pickableProjectGroups(
+            sortHomeProjectScopes({
+              scopes: projectScopes,
+              threads: props.threads,
+              pendingTasks: [],
+              projectSortOrder: "updated_at",
+            }),
+          ).map((scope) => ({
+            key: scope.key,
+            label: scope.title,
+          })),
+    [providedProjectFilterOptions, projectScopes, props.threads],
   );
   const hasSearchQuery = props.searchQuery.trim().length > 0;
-  const projectByKey = (() => {
+  const projectByKey = useMemo(() => {
     const map = new Map<string, EnvironmentProject>();
-    for (const project of props.projects) {
+    for (const project of projects) {
       map.set(scopedProjectKey(project.environmentId, project.id), project);
     }
     return map;
+  }, [projects]);
+  const multiEnvironmentLabelKey = (() => {
+    const entries = Object.entries(props.savedConnectionsById);
+    if (entries.length <= 1) return "";
+    return entries
+      .map(([id, connection]) => `${id}\u0000${connection.environmentLabel ?? ""}`)
+      .sort()
+      .join("\u0001");
   })();
+  const environmentLabelById = useMemo(() => {
+    if (multiEnvironmentLabelKey === "") return EMPTY_ENVIRONMENT_LABELS;
+    const map = new Map<string, string | null>();
+    for (const pair of multiEnvironmentLabelKey.split("\u0001")) {
+      const separator = pair.indexOf("\u0000");
+      if (separator === -1) continue;
+      const id = pair.slice(0, separator);
+      const label = pair.slice(separator + 1);
+      map.set(id, label.length > 0 ? label : null);
+    }
+    return map;
+  }, [multiEnvironmentLabelKey]);
 
   const v2ProjectScopeKey = props.selectedProjectKey;
   // An archived project's filter reads as all projects, matching the filter menu.
@@ -365,14 +399,6 @@ export function HomeScreen(props: HomeScreenProps) {
       : { projectIds: v2ScopedProjectGroup.projectRefs.map((ref) => ref.projectId) },
   );
   const threadSearchMatchByKey = useThreadListSearchMatches(props.threads, threadSearch);
-  const v2ProjectTitleByProjectKey = new Map(
-    projectScopes.flatMap((scope) =>
-      scope.projectRefs.map(
-        (projectRef) =>
-          [scopedProjectKey(projectRef.environmentId, projectRef.projectId), scope.title] as const,
-      ),
-    ),
-  );
   const handleSettleThread = props.onSettleThread;
   const handleSnoozeThread = props.onSnoozeThread;
   const handleUnsnoozeThread = props.onUnsnoozeThread;
@@ -467,10 +493,10 @@ export function HomeScreen(props: HomeScreenProps) {
     onSelectThread(thread);
   };
   useThreadJumpShortcuts(threadListV2Items, selectThread, props.onSelectPendingTask);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the list's visible range after commit to enable swipe gestures on those rows
-  useEffect(() => {
-    if (swipeEnabled) activateVisibleRows(threadListV2Items);
-  }, [activateVisibleRows, swipeEnabled, threadListV2Items]);
+
+  const effectiveRowPermissionsByEnvironmentId = firstPaintReady
+    ? rowPermissionsByEnvironmentId
+    : EMPTY_ROW_PERMISSIONS;
 
   const renderV2Item = ({ item }: { readonly item: ThreadListV2ListItem }) => {
     if (item.type === "v2-pending") {
@@ -489,12 +515,7 @@ export function HomeScreen(props: HomeScreenProps) {
                 selectedThreadKey)
           }
           project={projectByKey.get(pendingScopeKey) ?? null}
-          environmentLabel={
-            Object.keys(props.savedConnectionsById).length > 1
-              ? (props.savedConnectionsById[item.pendingTask.environmentId]?.environmentLabel ??
-                null)
-              : null
-          }
+          environmentLabel={environmentLabelById.get(item.pendingTask.environmentId) ?? null}
           environmentMachine={machineByEnvironmentId.get(item.pendingTask.environmentId)}
           showPendingDivider={item.showPendingDivider}
           showTrailingDivider={item.showTrailingDivider}
@@ -504,7 +525,6 @@ export function HomeScreen(props: HomeScreenProps) {
           onSwipeableClose={handleSwipeableClose}
           onSwipeableWillOpen={handleSwipeableWillOpen}
           simultaneousSwipeGesture={homeScrollGesture}
-          activationKey={item.key}
         />
       );
     }
@@ -540,7 +560,8 @@ export function HomeScreen(props: HomeScreenProps) {
     }
     const thread = item.item.thread;
     const rowPermissions =
-      rowPermissionsByEnvironmentId.get(thread.environmentId) ?? DEFAULT_THREAD_ROW_PERMISSIONS;
+      effectiveRowPermissionsByEnvironmentId.get(thread.environmentId) ??
+      DEFAULT_THREAD_ROW_PERMISSIONS;
     return (
       <ThreadListV2Row
         rowLayout={rowLayout}
@@ -566,11 +587,7 @@ export function HomeScreen(props: HomeScreenProps) {
         project={projectByKey.get(scopedProjectKey(thread.environmentId, thread.projectId)) ?? null}
         providerInstance={resolveProviderInstance(thread)}
         providers={providersByEnvironmentId.get(thread.environmentId)}
-        environmentLabel={
-          Object.keys(props.savedConnectionsById).length > 1
-            ? (props.savedConnectionsById[thread.environmentId]?.environmentLabel ?? null)
-            : null
-        }
+        environmentLabel={environmentLabelById.get(thread.environmentId) ?? null}
         environmentMachine={machineByEnvironmentId.get(thread.environmentId)}
         searchMatch={
           // Only rows listed for their messages show one and open at it.
@@ -617,38 +634,64 @@ export function HomeScreen(props: HomeScreenProps) {
         onSwipeableClose={handleSwipeableClose}
         onSwipeableWillOpen={handleSwipeableWillOpen}
         simultaneousSwipeGesture={homeScrollGesture}
-        activationKey={item.key}
       />
     );
   };
   const v2KeyExtractor = (item: ThreadListV2ListItem) => item.key;
 
-  // extraData changes invalidate every visible row; put the minute clock on items to limit updates.
-  const v2ExtraData = {
-    snoozeMenuLocale,
-    activeNewTask,
-    projectByKey,
-    projectTitleByProjectKey: v2ProjectTitleByProjectKey,
-    listEnvironments,
-    rowPermissionsByEnvironmentId,
-    savedConnectionsById: props.savedConnectionsById,
-    searchQuery: props.searchQuery,
-    selectedThreadKey,
-    threadSearchMatchByKey,
-    workingShelfEnabled,
-    rowLayout,
-  };
+  // extraData changes invalidate every visible row; keep all fields referentially stable across ticks.
+  const v2ExtraData = useMemo(
+    () => ({
+      firstPaintReady,
+      snoozeMenuLocale,
+      activeNewTask,
+      projectByKey,
+      listEnvironments,
+      rowPermissionsByEnvironmentId: effectiveRowPermissionsByEnvironmentId,
+      environmentLabelById,
+      searchQuery: props.searchQuery,
+      selectedThreadKey,
+      threadSearchMatchByKey,
+      workingShelfEnabled,
+      rowLayout,
+    }),
+    [
+      firstPaintReady,
+      snoozeMenuLocale,
+      activeNewTask,
+      projectByKey,
+      listEnvironments,
+      effectiveRowPermissionsByEnvironmentId,
+      environmentLabelById,
+      props.searchQuery,
+      selectedThreadKey,
+      threadSearchMatchByKey,
+      workingShelfEnabled,
+      rowLayout,
+    ],
+  );
 
   const hasAnyThreads =
-    props.threads.some((thread) => thread.archivedAt === null) ||
+    threadListV2Items.length > 0 ||
     props.pendingTasks.length > 0 ||
-    threadListV2Layout.settledCount > 0;
+    threadListV2Layout.settledCount > 0 ||
+    props.threads.some((thread) => thread.archivedAt === null);
   // A hidden list gets no layout, so it never reports its rows as laid out.
   const hasRowsToLayOut = props.visible && hasAnyThreads && threadListV2Items.length > 0;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- holds the native launch splash, which is outside React, until the rows are gone or this list unmounts; a layout effect runs before the splash hides in this commit
   useLayoutEffect(() => {
     return hasRowsToLayOut ? holdLaunchSplashForHomeRows() : undefined;
   }, [hasRowsToLayOut]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- guarantees the post-first-paint gate opens even when the list is empty or onLoad does not fire
+  useEffect(() => {
+    if (firstPaintReady) return;
+    if (!hasRowsToLayOut) {
+      markHomeFirstPaintReady();
+      return;
+    }
+    const timer = setTimeout(markHomeFirstPaintReady, FIRST_PAINT_SAFETY_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [firstPaintReady, hasRowsToLayOut]);
   const selectedEnvironmentLabel =
     props.selectedEnvironmentId === null
       ? null
@@ -713,17 +756,7 @@ export function HomeScreen(props: HomeScreenProps) {
         <ThreadListFilters
           gutter={sidebarSurface ? 8 : 0}
           environments={props.environments}
-          projects={pickableProjectGroups(
-            sortHomeProjectScopes({
-              scopes: projectScopes,
-              threads: props.threads,
-              pendingTasks: [],
-              projectSortOrder: "updated_at",
-            }),
-          ).map((scope) => ({
-            key: scope.key,
-            label: scope.title,
-          }))}
+          projects={projectFilterOptions}
           selectedEnvironmentId={props.selectedEnvironmentId}
           selectedProjectKey={props.selectedProjectKey}
           onEnvironmentChange={props.onEnvironmentChange}
@@ -787,79 +820,99 @@ export function HomeScreen(props: HomeScreenProps) {
     );
   }
 
+  const estimatedListWidth = Math.round(
+    columnMetrics?.width ??
+      (sidebarSurface ? Math.min(380, Math.round(windowWidth * 0.32)) : windowWidth),
+  );
+  const estimatedListHeight = Math.round(columnMetrics?.height ?? windowHeight);
+
   return (
     <View className={containerClassName}>
       <ScreenContent surface="screen">
         <View className={cn("flex-1", Platform.OS !== "android" && contentBackground)}>
-          <SwipeableScrollGateProvider enabled={swipeEnabled} activation={swipeRowActivation}>
-            <GestureDetector gesture={homeScrollGesture}>
-              <AnimatedLegendList
-                itemLayoutAnimation={THREAD_LIST_ROW_LAYOUT}
-                ref={listRef}
-                onLoad={() => {
-                  settleLaunchSplashHomeRows();
-                  activateVisibleRows(threadListV2Items);
-                }}
-                onTouchStart={(event) => trackListTouches(event, true)}
-                onTouchEnd={(event) => trackListTouches(event, false)}
-                onTouchCancel={(event) => trackListTouches(event, false)}
-                renderScrollComponent={Platform.OS === "ios" ? renderHomeScrollView : undefined}
-                data={threadListV2Items}
-                renderItem={renderV2Item}
-                keyExtractor={v2KeyExtractor}
-                getItemType={(item) => item.type}
-                itemsAreEqual={threadListV2ListItemsAreEqual}
-                estimatedItemSize={ESTIMATED_THREAD_LIST_V2_ROW_HEIGHT}
-                drawDistance={THREAD_LIST_V2_DRAW_DISTANCE}
-                recycleItems
-                extraData={v2ExtraData}
-                ListHeaderComponent={v2ListHeader}
-                // Lifted above the rows so an iOS filter menu's dismissal morph is not covered.
-                ListHeaderComponentStyle={{ zIndex: 1 }}
-                ListFooterComponent={
-                  settledShelfExpanded && threadListV2Layout.hiddenSettledCount > 0 ? (
-                    <ThreadListV2ShowMoreRow
-                      hiddenCount={threadListV2Layout.hiddenSettledCount}
-                      {...(olderSettledShelf.loading
-                        ? { state: "loading" as const }
-                        : olderSettledShelf.failed
-                          ? { state: "failed" as const }
-                          : {})}
-                      onPress={() => {
-                        olderSettledShelf.retry();
-                        showMoreSettled();
-                      }}
-                    />
-                  ) : null
-                }
-                ListEmptyComponent={v2ListEmpty}
-                style={{ flex: 1 }}
-                automaticallyAdjustsScrollIndicatorInsets={Platform.OS === "ios"}
-                contentInsetAdjustmentBehavior="never"
-                contentInset={Platform.OS === "ios" ? { top: contentTopInset } : undefined}
-                initialScrollOffset={
-                  initialScrollOffset > 0 ? initialScrollOffset - contentTopInset : undefined
-                }
-                showsVerticalScrollIndicator={false}
-                keyboardDismissMode="on-drag"
-                keyboardShouldPersistTaps="handled"
-                {...scrollGateHandlers}
-                scrollEventThrottle={16}
-                contentContainerStyle={{
-                  paddingLeft:
-                    (contentSideInsets?.left ?? 0) + (sidebarSurface ? 8 : 0) + androidListGutter,
-                  paddingRight:
-                    (contentSideInsets?.right ?? 0) + (sidebarSurface ? 8 : 0) + androidListGutter,
-                  paddingBottom:
-                    Platform.OS === "ios"
-                      ? iosBottomClearance
-                      : (workspace?.bottomClearance ??
-                        Math.max(insets.bottom, 16) +
-                          (Platform.OS === "android" ? fabClearance : 88)),
-                }}
-              />
-            </GestureDetector>
-          </SwipeableScrollGateProvider>
+          <HomeFirstPaintReadyContext value={firstPaintReady}>
+            <SwipeableScrollGateProvider enabled={swipeEnabled}>
+              <GestureDetector gesture={homeScrollGesture}>
+                <AnimatedLegendList
+                  itemLayoutAnimation={firstPaintReady ? THREAD_LIST_ROW_LAYOUT : undefined}
+                  ref={listRef}
+                  onLoad={() => {
+                    settleLaunchSplashHomeRows();
+                    scheduleHomeFirstPaintReady();
+                  }}
+                  renderScrollComponent={Platform.OS === "ios" ? renderHomeScrollView : undefined}
+                  data={threadListV2Items}
+                  renderItem={renderV2Item}
+                  keyExtractor={v2KeyExtractor}
+                  getItemType={(item) => item.type}
+                  itemsAreEqual={threadListV2ListItemsAreEqual}
+                  estimatedItemSize={ESTIMATED_THREAD_LIST_V2_ROW_HEIGHT}
+                  {...(estimatedListWidth > 0 && estimatedListHeight > 0
+                    ? {
+                        estimatedListSize: {
+                          width: estimatedListWidth,
+                          height: estimatedListHeight,
+                        },
+                      }
+                    : {})}
+                  drawDistance={
+                    firstPaintReady
+                      ? THREAD_LIST_V2_DRAW_DISTANCE
+                      : THREAD_LIST_V2_INITIAL_DRAW_DISTANCE
+                  }
+                  showImmediately
+                  recycleItems
+                  extraData={v2ExtraData}
+                  ListHeaderComponent={v2ListHeader}
+                  // Lifted above the rows so an iOS filter menu's dismissal morph is not covered.
+                  ListHeaderComponentStyle={{ zIndex: 1 }}
+                  ListFooterComponent={
+                    settledShelfExpanded && threadListV2Layout.hiddenSettledCount > 0 ? (
+                      <ThreadListV2ShowMoreRow
+                        hiddenCount={threadListV2Layout.hiddenSettledCount}
+                        {...(olderSettledShelf.loading
+                          ? { state: "loading" as const }
+                          : olderSettledShelf.failed
+                            ? { state: "failed" as const }
+                            : {})}
+                        onPress={() => {
+                          olderSettledShelf.retry();
+                          showMoreSettled();
+                        }}
+                      />
+                    ) : null
+                  }
+                  ListEmptyComponent={v2ListEmpty}
+                  style={{ flex: 1 }}
+                  automaticallyAdjustsScrollIndicatorInsets={Platform.OS === "ios"}
+                  contentInsetAdjustmentBehavior="never"
+                  contentInset={Platform.OS === "ios" ? { top: contentTopInset } : undefined}
+                  initialScrollOffset={
+                    initialScrollOffset > 0 ? initialScrollOffset - contentTopInset : undefined
+                  }
+                  showsVerticalScrollIndicator={false}
+                  keyboardDismissMode="on-drag"
+                  keyboardShouldPersistTaps="handled"
+                  {...scrollGateHandlers}
+                  scrollEventThrottle={16}
+                  contentContainerStyle={{
+                    paddingLeft:
+                      (contentSideInsets?.left ?? 0) + (sidebarSurface ? 8 : 0) + androidListGutter,
+                    paddingRight:
+                      (contentSideInsets?.right ?? 0) +
+                      (sidebarSurface ? 8 : 0) +
+                      androidListGutter,
+                    paddingBottom:
+                      Platform.OS === "ios"
+                        ? iosBottomClearance
+                        : (workspace?.bottomClearance ??
+                          Math.max(insets.bottom, 16) +
+                            (Platform.OS === "android" ? fabClearance : 88)),
+                  }}
+                />
+              </GestureDetector>
+            </SwipeableScrollGateProvider>
+          </HomeFirstPaintReadyContext>
         </View>
       </ScreenContent>
     </View>

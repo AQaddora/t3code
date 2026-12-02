@@ -13,8 +13,10 @@ import {
 } from "@t3tools/shared/projectFavicon";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
+import { useHomeRowFirstPaintReady } from "../features/home/home-first-paint-gate";
 import { useAppearancePreferences } from "../features/settings/appearance/AppearancePreferencesProvider";
 import { projectFaviconUrlAtom } from "../state/assets";
+import { peekProjectFaviconDataUrlSync } from "../lib/projectFaviconDatabaseCache";
 import {
   countGlyphs,
   projectAutoMonogram,
@@ -49,8 +51,17 @@ export const ProjectFavicon = memo(function ProjectFavicon(props: {
   const size = props.size ?? 42;
   const symbol = resolveProjectIconSymbol(props.projectIcon);
   const glyph = resolveProjectIconGlyph(props.projectIcon, props.projectTitle);
-  const faviconUrl = useAtomValue(
-    props.workspaceRoot == null || glyph !== null
+  const firstPaintReady = useHomeRowFirstPaintReady();
+  const needsFavicon = props.workspaceRoot != null && symbol === null && glyph === null;
+  const cachedFaviconUrl = needsFavicon
+    ? peekProjectFaviconDataUrlSync({
+        environmentId: props.environmentId,
+        cwd: props.workspaceRoot,
+        faviconPath: props.faviconPath,
+      })
+    : null;
+  const liveFaviconUrl = useAtomValue(
+    !firstPaintReady || !needsFavicon
       ? EMPTY_FAVICON_URL
       : projectFaviconUrlAtom({
           environmentId: props.environmentId,
@@ -58,6 +69,7 @@ export const ProjectFavicon = memo(function ProjectFavicon(props: {
           faviconPath: props.faviconPath,
         }),
   );
+  const faviconUrl = liveFaviconUrl ?? cachedFaviconUrl;
   const renderableFaviconUrl = isProjectFaviconFallbackUrl(faviconUrl) ? null : faviconUrl;
   // Key remote images by revision so token rotation reuses the cache while changed icons reload.
   const cacheKey =
@@ -190,19 +202,19 @@ function ProjectFaviconImage(props: {
   readonly size: number;
 }) {
   const gt = useGT();
+  const isDataUri = props.faviconUrl?.startsWith("data:") === true;
   const faviconRequest = createProjectFaviconRequest(props.cacheKey, props.faviconUrl);
   // Registers with the module-level loader before the Image's native onLoad/onError can fire,
   // so stale loads for a superseded URL under the same cacheKey are ignored.
+  // Inline data URIs render already-loaded and do not need request tracking.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- marks this favicon URL as the current request in the module registry before the native Image reports load or error
   useLayoutEffect(() => {
-    if (faviconRequest === null) return;
+    if (faviconRequest === null || isDataUri) return;
     return beginProjectFaviconRequest(faviconRequest);
-  }, [faviconRequest]);
+  }, [faviconRequest, isDataUri]);
 
   const [status, setStatus] = useState<"loading" | "loaded" | "error">(() =>
-    props.faviconUrl?.startsWith("data:") || hasLoadedProjectFavicon(props.cacheKey)
-      ? "loaded"
-      : "loading",
+    isDataUri || hasLoadedProjectFavicon(props.cacheKey) ? "loaded" : "loading",
   );
 
   const { themeAppearance } = useAppearancePreferences();
@@ -256,12 +268,16 @@ function ProjectFaviconImage(props: {
             ...(showImage ? {} : { position: "absolute" as const, opacity: 0 }),
           }}
           contentFit="contain"
-          onLoad={() => {
-            if (!markProjectFaviconLoaded(faviconRequest)) return;
-            setStatus("loaded");
-          }}
+          onLoad={
+            isDataUri
+              ? undefined
+              : () => {
+                  if (!markProjectFaviconLoaded(faviconRequest)) return;
+                  setStatus("loaded");
+                }
+          }
           onError={() => {
-            if (!markProjectFaviconFailed(faviconRequest)) return;
+            if (!isDataUri && !markProjectFaviconFailed(faviconRequest)) return;
             setStatus("error");
           }}
         />

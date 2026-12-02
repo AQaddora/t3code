@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { useGT, useMessages } from "gt-react-native";
 
 import { AppBar } from "../../components/ui/AppBar";
@@ -14,7 +15,7 @@ import {
   type ThreadGitControlsProps,
 } from "./ThreadGitControls";
 
-export function ThreadHeader(props: {
+export const ThreadHeader = memo(function ThreadHeader(props: {
   readonly title: string;
   readonly subtitle: string;
   readonly gitControls: ThreadGitControlsProps;
@@ -66,4 +67,4 @@ export function ThreadHeader(props: {
       hideBottomBorder
     />
   );
-}
+});

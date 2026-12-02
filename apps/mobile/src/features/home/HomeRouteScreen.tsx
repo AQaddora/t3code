@@ -226,8 +226,10 @@ export function HomeRouteScreen() {
           }}
           onStartNewTask={startNewTask}
           pendingTasks={pendingTasks}
+          projectFilterOptions={projectFilterOptions}
           projectGroupingMode={listOptions.projectGroupingMode}
           projects={projects}
+          projectScopes={projectScopes}
           projectSortOrder={listOptions.projectSortOrder}
           savedConnectionsById={savedConnectionsById}
           searchQuery={searchQuery}
