@@ -115,7 +115,10 @@ export class ConnectionDriver extends Context.Service<
       route: ConnectionRoute,
     ) => Effect.Effect<RoutePreflight>;
     /** Asks the host behind a live session to answer a fresh request on the session's own origin. */
-    readonly checkHost: (prepared: PreparedConnection) => Effect.Effect<RouteCheck>;
+    readonly checkHost: (
+      prepared: PreparedConnection,
+      options?: { readonly timeoutMs?: number },
+    ) => Effect.Effect<RouteCheck>;
   }
 >()("@t3tools/client-runtime/connection/driver/ConnectionDriver") {}
 
@@ -467,10 +470,15 @@ export const make = Effect.gen(function* () {
 
   // The descriptor is public, so this sends no credential to whatever
   // answers at a saved LAN address on a different network.
-  const checkDescriptor = (httpBaseUrl: string, environmentId: string, keepsItsHost: boolean) =>
+  const checkDescriptor = (
+    httpBaseUrl: string,
+    environmentId: string,
+    keepsItsHost: boolean,
+    timeoutMs: number = ROUTE_CHECK_TIMEOUT_MS,
+  ) =>
     fetchRemoteEnvironmentDescriptor({
       httpBaseUrl,
-      timeoutMs: ROUTE_CHECK_TIMEOUT_MS,
+      timeoutMs,
     }).pipe(
       Effect.option,
       // The connect this check leads to skips its own read. Every answer, even a
@@ -498,11 +506,12 @@ export const make = Effect.gen(function* () {
     );
   };
 
-  const checkHost = (prepared: PreparedConnection) =>
+  const checkHost = (prepared: PreparedConnection, options?: { readonly timeoutMs?: number }) =>
     checkDescriptor(
       prepared.httpBaseUrl,
       prepared.environmentId,
       prepared.httpBaseUrl.startsWith("https:"),
+      options?.timeoutMs,
     ).pipe(
       Effect.withSpan("ConnectionDriver.checkHost", {
         attributes: { "connection.target.kind": prepared.target._tag },

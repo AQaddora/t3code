@@ -8,6 +8,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
@@ -766,6 +768,77 @@ describe("ConnectionDriver", () => {
           expect(openingSessions).toEqual([session]);
           expect(error).toMatchObject({ _tag: "ConnectionBlockedError", reason: "unsupported" });
         }),
+    );
+
+    it.effect(
+      "aborts checkHost early when a shorter timeoutMs is provided to evict stale keep-alive sockets",
+      () =>
+        Effect.gen(function* () {
+          let calls = 0;
+          let abortedFirst = false;
+          const client = HttpClient.make((request) => {
+            calls += 1;
+            const call = calls;
+            if (call === 1) {
+              return Effect.never.pipe(
+                Effect.onInterrupt(() =>
+                  Effect.sync(() => {
+                    abortedFirst = true;
+                  }),
+                ),
+              );
+            }
+            return Effect.sleep("50 millis").pipe(
+              Effect.as(
+                HttpClientResponse.fromWeb(
+                  request,
+                  Response.json({
+                    environmentId: environment.environmentId,
+                    label: "Host",
+                    platform: { os: "linux", arch: "x64" },
+                    serverVersion: "0.0.0-test",
+                    capabilities: { repositoryIdentity: true },
+                  }),
+                ),
+              ),
+            );
+          });
+          const driver = yield* ConnectionDriver.make.pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                Layer.mock(ConnectionResolver.ConnectionResolver)({}),
+                Layer.mock(RpcSession.RpcSessionFactory)({}),
+                Layer.mock(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization)({
+                  rememberCheckedDescriptor: () => Effect.void,
+                }),
+                Layer.succeed(HttpClient.HttpClient, client),
+              ),
+            ),
+          );
+          const prepared: PreparedConnection = {
+            environmentId: environment.environmentId,
+            label: "Host",
+            httpBaseUrl: "https://host.example.test",
+            socketUrl: "wss://host.example.test/ws",
+            httpAuthorization: null,
+            target: preferred,
+          };
+
+          const firstFiber = yield* driver
+            .checkHost(prepared, { timeoutMs: 500 })
+            .pipe(Effect.forkChild);
+          yield* TestClock.adjust("499 millis");
+          expect(firstFiber.pollUnsafe()).toBeUndefined();
+          expect(abortedFirst).toBe(false);
+
+          yield* TestClock.adjust("1 millis");
+          expect(yield* Fiber.join(firstFiber)).toBe("silent");
+          expect(abortedFirst).toBe(true);
+
+          const secondFiber = yield* driver.checkHost(prepared).pipe(Effect.forkChild);
+          yield* TestClock.adjust("50 millis");
+          expect(yield* Fiber.join(secondFiber)).toBe("answered");
+        }).pipe(Effect.provide(TestClock.layer())),
     );
   });
 });
