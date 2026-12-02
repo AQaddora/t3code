@@ -12258,7 +12258,6 @@
   "d5562f5bd8871db6": "Voir la version sur GitHub",
   "ffde04b5f49a6c11": "{count, plural, one {{count} autre modification sur GitHub} other {{count} autres modifications sur GitHub}}",
   "a397f9175b6a6ef4": "{count, plural, one {{count} version plus ancienne sur GitHub} other {{count} versions plus anciennes sur GitHub}}",
-  "05c953d942199bee": "Mise à jour prête à être téléchargée",
   "bf9b64067962d8fa": "Nouveautés",
   "f2558154d4c241ee": [
     "Modifications dans ",
@@ -13295,5 +13294,20 @@
   "987dc6b9898eff50": "Exécution du workflow",
   "cc33fdbe7deb587e": "Sélectionnez d’abord une exécution",
   "e3588d60727537d6": "Impossible de déplacer le message en file d’attente vers le stash",
-  "4cc9772e657ae667": "Le message est toujours en file d’attente."
+  "4cc9772e657ae667": "Le message est toujours en file d’attente.",
+  "76b0f7d56c96017f": "Mise à jour prête à être téléchargée",
+  "709049cf595bbde0": "Mise à jour prête à être installée",
+  "9f9d24e009585477": [
+    "Serveurs vers",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    }
+  ]
 }

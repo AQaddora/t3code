@@ -12258,7 +12258,6 @@
   "d5562f5bd8871db6": "Ver versão no GitHub",
   "ffde04b5f49a6c11": "{count, plural, one {Mais {count} alteração no GitHub} other {Mais {count} alterações no GitHub}}",
   "a397f9175b6a6ef4": "{count, plural, one {{count} versão anterior no GitHub} other {{count} versões anteriores no GitHub}}",
-  "05c953d942199bee": "Atualização pronta para baixar",
   "bf9b64067962d8fa": "O que mudou",
   "f2558154d4c241ee": [
     "Alterações em ",
@@ -13295,5 +13294,20 @@
   "987dc6b9898eff50": "Execução do fluxo de trabalho",
   "cc33fdbe7deb587e": "Selecione uma execução primeiro",
   "e3588d60727537d6": "Não foi possível mover a mensagem da fila para o stash",
-  "4cc9772e657ae667": "A mensagem ainda está na fila."
+  "4cc9772e657ae667": "A mensagem ainda está na fila.",
+  "76b0f7d56c96017f": "Atualização pronta para baixar",
+  "709049cf595bbde0": "Atualização pronta para instalar",
+  "9f9d24e009585477": [
+    "Servidores para",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    }
+  ]
 }

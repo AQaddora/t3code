@@ -12230,7 +12230,6 @@
   "d5562f5bd8871db6": "Zobacz wydanie na GitHubie",
   "ffde04b5f49a6c11": "{count, plural, one {{count} kolejna zmiana na GitHubie} few {{count} kolejne zmiany na GitHubie} many {{count} kolejnych zmian na GitHubie} other {{count} kolejnych zmian na GitHubie}}",
   "a397f9175b6a6ef4": "{count, plural, one {{count} starsze wydanie na GitHubie} few {{count} starsze wydania na GitHubie} many {{count} starszych wydań na GitHubie} other {{count} starszych wydań na GitHubie}}",
-  "05c953d942199bee": "Aktualizacja gotowa do pobrania",
   "bf9b64067962d8fa": "Co się zmieniło",
   "f2558154d4c241ee": [
     "Zmiany w ",
@@ -13303,5 +13302,20 @@
   "987dc6b9898eff50": "Uruchomienie przepływu pracy",
   "cc33fdbe7deb587e": "Najpierw wybierz uruchomienie",
   "e3588d60727537d6": "Nie udało się przenieść wiadomości z kolejki do schowka",
-  "4cc9772e657ae667": "Wiadomość nadal jest w kolejce."
+  "4cc9772e657ae667": "Wiadomość nadal jest w kolejce.",
+  "76b0f7d56c96017f": "Aktualizacja gotowa do pobrania",
+  "709049cf595bbde0": "Aktualizacja gotowa do instalacji",
+  "9f9d24e009585477": [
+    "Serwery do",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "k": "_gt_value_2",
+        "v": "v"
+      }
+    }
+  ]
 }
