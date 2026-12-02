@@ -107,7 +107,11 @@ import {
   sortHomeProjectScopes,
 } from "./homeThreadList";
 import { perfProbe } from "../development/perf-probe-hooks";
-import { updateBootSnapshot } from "../../persistence/boot-snapshot";
+import {
+  flushBootSnapshotSync,
+  readBootSnapshotSync,
+  updateBootSnapshot,
+} from "../../persistence/boot-snapshot";
 import { shellCachesReadAtom } from "../../state/shell";
 import {
   applyBootFirstScreenShelfCounts,
@@ -841,7 +845,11 @@ export function HomeScreen(props: HomeScreenProps) {
     const signature = homeFirstScreenSignature(snapshot);
     if (signature === lastPersistedSnapshotSigRef.current) return;
     lastPersistedSnapshotSigRef.current = signature;
+    const isInitialCapture = readBootSnapshotSync()?.homeFirstScreen === undefined;
     updateBootSnapshot({ homeFirstScreen: snapshot });
+    if (isInitialCapture && snapshot.rows.length > 0) {
+      flushBootSnapshotSync();
+    }
   }, [
     activeFilterKey,
     hasSearchQuery,

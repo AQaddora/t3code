@@ -224,8 +224,7 @@ const makeAvailable = Effect.gen(function* () {
                        AND (kind != 'pull-request' OR updated_at >= ?)`;
       const minUpdatedAt = now - 30 * 24 * 60 * 60_000;
       const row =
-        (kind === "shell" || kind === "server-config") &&
-        typeof database.getFirstSync === "function"
+        kind === "server-config" && typeof database.getFirstSync === "function"
           ? yield* Effect.try({
               try: () =>
                 database.getFirstSync<{ readonly payload: string }>(

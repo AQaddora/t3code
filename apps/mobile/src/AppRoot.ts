@@ -12,11 +12,10 @@ const appListeners = new Set<() => void>();
 // before evaluating the UI bundle.
 startLaunchConnections();
 
-// Yield one macrotask so launch I/O dispatches before Intl polyfills and App's module graph
-// evaluate; Intl polyfills install right before App so GT captures the patched constructors.
+// Yield one macrotask so launch I/O dispatches before App's module graph evaluates; no artificial
+// delay so the splash never stalls.
 setTimeout(() => {
   markPerfProbe("ui-modules-start");
-  require("./i18n/intl-polyfills");
   app = createElement((require("./App") as AppModule).default);
   markPerfProbe("modules-evaluated");
   for (const notify of appListeners) notify();

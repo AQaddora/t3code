@@ -16,6 +16,17 @@ import {
 } from "./dpop";
 import * as Dpop from "./dpop";
 
+const expoCryptoDigestSpy = vi.hoisted(() =>
+  vi.fn((algorithm: string, data: unknown) => {
+    if (!(data instanceof Uint8Array)) {
+      return Promise.reject(new TypeError("expo-crypto digest data must be a typed array."));
+    }
+    return Promise.resolve(
+      new Uint8Array(NodeCrypto.createHash(algorithm).update(data).digest()).buffer,
+    );
+  }),
+);
+
 vi.mock("expo-crypto", () => ({
   CryptoDigestAlgorithm: {
     SHA1: "SHA-1",
@@ -26,14 +37,7 @@ vi.mock("expo-crypto", () => ({
   getRandomBytes: (byteCount: number) => new Uint8Array(NodeCrypto.randomBytes(byteCount)),
   getRandomBytesAsync: (byteCount: number) =>
     Promise.resolve(new Uint8Array(NodeCrypto.randomBytes(byteCount))),
-  digest: (algorithm: string, data: unknown) => {
-    if (!(data instanceof Uint8Array)) {
-      return Promise.reject(new TypeError("expo-crypto digest data must be a typed array."));
-    }
-    return Promise.resolve(
-      new Uint8Array(NodeCrypto.createHash(algorithm).update(data).digest()).buffer,
-    );
-  },
+  digest: expoCryptoDigestSpy,
 }));
 
 const secureStore = new Map<string, string>();
@@ -92,12 +96,46 @@ const nativeBuilds = [
 ];
 
 describe("mobile DPoP", () => {
-  it.effect("passes typed-array digest input through the Expo Crypto adapter", () =>
-    Effect.gen(function* () {
-      const digest = yield* Digest.Digest;
-      const hex = yield* digest.digestHex(Digest.sha256, new TextEncoder().encode("typed-array"));
+  it.effect(
+    "hashes SHA-256 synchronously in JS matching Node crypto across block boundaries and subarrays",
+    () =>
+      Effect.gen(function* () {
+        expoCryptoDigestSpy.mockClear();
+        const encoder = new TextEncoder();
+        const cases = [
+          new Uint8Array(0),
+          encoder.encode("a"),
+          encoder.encode("typed-array"),
+          encoder.encode("x".repeat(55)),
+          encoder.encode("x".repeat(56)),
+          encoder.encode("x".repeat(57)),
+          encoder.encode("x".repeat(63)),
+          encoder.encode("x".repeat(64)),
+          encoder.encode("x".repeat(65)),
+          encoder.encode("x".repeat(119)),
+          encoder.encode("x".repeat(120)),
+          encoder.encode("x".repeat(128)),
+          encoder.encode("eyJhbGciOiJFUzI1NiJ9.payload-with-unicode-🚀.signature".repeat(8)),
+          new Uint8Array([99, 98, ...encoder.encode("subarray-offset-test"), 97]).subarray(2, 22),
+        ];
 
-      expect(hex).toBe(NodeCrypto.createHash("sha256").update("typed-array").digest("hex"));
+        const digest = yield* Digest.Digest;
+        for (const input of cases) {
+          const hex = yield* digest.digestHex(Digest.sha256, input);
+          expect(hex).toBe(NodeCrypto.createHash("sha256").update(input).digest("hex"));
+        }
+        expect(expoCryptoDigestSpy).not.toHaveBeenCalled();
+      }).pipe(Effect.provide(Dpop.layer)),
+  );
+
+  it.effect("passes non-SHA-256 digest input through the Expo Crypto adapter", () =>
+    Effect.gen(function* () {
+      expoCryptoDigestSpy.mockClear();
+      const digest = yield* Digest.Digest;
+      const hex = yield* digest.digestHex(Digest.sha512, new TextEncoder().encode("typed-array"));
+
+      expect(hex).toBe(NodeCrypto.createHash("sha512").update("typed-array").digest("hex"));
+      expect(expoCryptoDigestSpy).toHaveBeenCalledTimes(1);
     }).pipe(Effect.provide(Dpop.layer)),
   );
 

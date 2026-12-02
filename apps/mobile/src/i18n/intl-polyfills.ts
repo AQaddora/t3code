@@ -4,10 +4,50 @@
 import { Platform } from "react-native";
 
 if (typeof Intl.getCanonicalLocales !== "function") {
-  require("@formatjs/intl-getcanonicallocales/polyfill");
+  let canonicalLocalesLoaded = false;
+  Object.defineProperty(Intl, "getCanonicalLocales", {
+    configurable: true,
+    enumerable: false,
+    get() {
+      if (!canonicalLocalesLoaded) {
+        canonicalLocalesLoaded = true;
+        require("@formatjs/intl-getcanonicallocales/polyfill-force");
+      }
+      return Intl.getCanonicalLocales;
+    },
+    set(value: typeof Intl.getCanonicalLocales) {
+      canonicalLocalesLoaded = true;
+      Object.defineProperty(Intl, "getCanonicalLocales", {
+        configurable: true,
+        enumerable: false,
+        writable: true,
+        value,
+      });
+    },
+  });
 }
 if (typeof Intl.Locale !== "function") {
-  require("@formatjs/intl-locale/polyfill");
+  let localeLoaded = false;
+  Object.defineProperty(Intl, "Locale", {
+    configurable: true,
+    enumerable: false,
+    get() {
+      if (!localeLoaded) {
+        localeLoaded = true;
+        require("@formatjs/intl-locale/polyfill-force");
+      }
+      return Intl.Locale;
+    },
+    set(value: typeof Intl.Locale) {
+      localeLoaded = true;
+      Object.defineProperty(Intl, "Locale", {
+        configurable: true,
+        enumerable: false,
+        writable: true,
+        value,
+      });
+    },
+  });
 }
 
 let displayNamesPolyfillLoaded = false;

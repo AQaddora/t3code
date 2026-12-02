@@ -37,7 +37,11 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
-import { updateBootSnapshot } from "../../persistence/boot-snapshot";
+import {
+  flushBootSnapshotSync,
+  readBootSnapshotSync,
+  updateBootSnapshot,
+} from "../../persistence/boot-snapshot";
 import { useProjects } from "../../state/entities";
 import { shellCachesReadAtom } from "../../state/shell";
 import { steadyNavigationThreadShellsAtom } from "../../state/threads";
@@ -554,7 +558,11 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     const signature = homeFirstScreenSignature(snapshot);
     if (signature === lastPersistedSnapshotSigRef.current) return;
     lastPersistedSnapshotSigRef.current = signature;
+    const isInitialCapture = readBootSnapshotSync()?.homeFirstScreen === undefined;
     updateBootSnapshot({ homeFirstScreen: snapshot });
+    if (isInitialCapture && snapshot.rows.length > 0) {
+      flushBootSnapshotSync();
+    }
   }, [
     activeFilterKey,
     catalogState.hasConnections,

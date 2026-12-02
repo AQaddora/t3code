@@ -2294,7 +2294,9 @@ describe("environment shell cold start", () => {
           { kind: "synchronized" },
         ]);
         yield* TestClock.adjust("5 millis");
-        expect((yield* SubscriptionRef.get(shellState)).snapshot).toEqual(Option.none());
+        const hydrating = yield* SubscriptionRef.get(shellState);
+        expect(hydrating.snapshot).toEqual(Option.none());
+        expect(hydrating.cacheHydrating).toBe(true);
 
         // Now loadShell finishes -> hydrated snapshot + buffered delta land together!
         yield* Deferred.succeed(
@@ -2309,6 +2311,7 @@ describe("environment shell cold start", () => {
           Stream.filter(
             (state) =>
               state.status === "live" &&
+              state.cacheHydrating === false &&
               Option.exists(
                 state.snapshot,
                 (snapshot) =>

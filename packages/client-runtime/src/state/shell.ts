@@ -78,6 +78,8 @@ export interface EnvironmentShellState {
     };
     readonly synchronizedSession?: RpcSession;
   };
+  /** True while a boot-cursor fast start is still hydrating the full cached shell in the background. */
+  readonly cacheHydrating?: boolean;
   /** Sequences of the thread removals applied since the latest authoritative snapshot. */
   readonly removedAt: ReadonlyMap<ThreadId, number>;
 }
@@ -314,6 +316,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     ...EMPTY_SHELL_STATE,
     snapshot: cachedSnapshot,
     status: shellStatusForSnapshot(cachedSnapshot),
+    ...(hasBootShellCursor ? { cacheHydrating: true } : {}),
   });
   const awaitingCompletion = yield* Ref.make(false);
   const activeSubscription = yield* Ref.make<ShellSubscription | null>(null);
@@ -557,6 +560,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           (bootstrap && nextSnapshot.snapshotSequence === previousSequence));
       next = {
         ...next,
+        cacheHydrating: false,
         ...(rewound
           ? {
               commandHistory: {
@@ -784,9 +788,12 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
             }
             yield* SubscriptionRef.update(state, (latest) =>
               Option.isSome(latest.snapshot)
-                ? latest
+                ? latest.cacheHydrating === true
+                  ? { ...latest, cacheHydrating: false }
+                  : latest
                 : {
                     ...latest,
+                    cacheHydrating: false,
                     snapshot: Option.some(hydratedSnapshot),
                     status: latest.status === "empty" ? "cached" : latest.status,
                   },
@@ -798,7 +805,11 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           }),
         ),
       ),
-      Effect.ensuring(Deferred.succeed(cacheHydrationDone, undefined)),
+      Effect.ensuring(
+        SubscriptionRef.update(state, (latest) =>
+          latest.cacheHydrating === true ? { ...latest, cacheHydrating: false } : latest,
+        ).pipe(Effect.andThen(Deferred.succeed(cacheHydrationDone, undefined))),
+      ),
       Effect.forkIn(stateScope, { startImmediately: true }),
     );
   }
