@@ -21,7 +21,7 @@ const excludedThreadSql = (alias: string) => `
   ${alias}.deleted_at IS NOT NULL
   OR ${alias}.archived_at IS NOT NULL
   OR (
-    json_valid(${alias}.payload_json)
+    json_valid(${alias}.payload_json) IS 1
     AND (
       json_extract(${alias}.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
       OR json_extract(${alias}.payload_json, '$.lineage.sideChat') IS 1
@@ -34,15 +34,7 @@ const excludedThreadSql = (alias: string) => `
 
 /** Threads eligible for thread search (not archived, deleted, delegated, subagent, side chat, workflow step, or departed). */
 export const searchableThreadCondition = (sql: SqlClient.SqlClient, alias = "threads") =>
-  sql.literal(`
-  ${alias}.deleted_at IS NULL
-  AND ${alias}.archived_at IS NULL
-  AND json_extract(${alias}.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
-  AND json_extract(${alias}.payload_json, '$.lineage.sideChat') IS NOT 1
-  AND json_extract(${alias}.payload_json, '$.lineage.workflowStep') IS NOT 1
-  AND json_type(${alias}.payload_json, '$.delegatedFrom') IS NOT 'object'
-  AND json_extract(${alias}.payload_json, '$.handoff.state') IS NOT 'departed'
-`);
+  sql.literal(`NOT (${excludedThreadSql(alias)})`);
 
 /**
  * Exclude attachment placeholders, generated notices, and non-searchable threads

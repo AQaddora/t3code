@@ -1,4 +1,3 @@
-import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import type { Thread } from "../types";
@@ -681,13 +680,21 @@ describe("buildThreadActionItems", () => {
     ]);
   });
 
-  it("hides subagent threads and tasks shown under their parent but keeps forks", () => {
+  it("hides subagent threads and delegated tasks but keeps forks", () => {
     const parentId = ThreadId.make("parent");
     const delegatedId = ThreadId.make("delegated");
     const items = buildThreadActionItems({
       threads: [
         makeThread({ id: parentId, title: "Parent" }),
-        makeThread({ id: delegatedId, title: "Delegated task" }),
+        makeThread({
+          id: delegatedId,
+          title: "Delegated task",
+          delegatedFrom: {
+            environmentId: LOCAL_ENVIRONMENT_ID,
+            threadId: parentId,
+            title: "Parent",
+          },
+        }),
         makeThread({
           id: ThreadId.make("subagent"),
           title: "Subagent",
@@ -707,9 +714,6 @@ describe("buildThreadActionItems", () => {
           },
         }),
       ],
-      delegatedUnderParent: new Set([
-        threadKey({ environmentId: LOCAL_ENVIRONMENT_ID, threadId: delegatedId }),
-      ]),
       projectByKey: new Map(),
       icon: null,
       runThread: async () => undefined,
@@ -828,63 +832,6 @@ describe("buildThreadActionItems", () => {
     });
 
     expect(items.map((item) => item.value)).toEqual(["thread:environment-local:listed"]);
-  });
-
-  it("breaks equal multi-environment ties in favor of the active environment and project", () => {
-    const envRemote = EnvironmentId.make("environment-remote");
-    const activeProjectId = ProjectId.make("project-active");
-    const otherProjectId = ProjectId.make("project-other");
-    const items = buildThreadActionItems({
-      threads: [
-        makeThread({
-          environmentId: envRemote,
-          projectId: activeProjectId,
-          id: ThreadId.make("remote"),
-          title: "Search polish",
-          updatedAt: "2026-03-10T00:00:00.000Z",
-          latestUserMessageAt: "2026-03-10T00:00:00.000Z",
-        }),
-        makeThread({
-          environmentId: LOCAL_ENVIRONMENT_ID,
-          projectId: otherProjectId,
-          id: ThreadId.make("local-other-project"),
-          title: "Search polish",
-          updatedAt: "2026-03-10T00:00:00.000Z",
-          latestUserMessageAt: "2026-03-10T00:00:00.000Z",
-        }),
-        makeThread({
-          environmentId: LOCAL_ENVIRONMENT_ID,
-          projectId: activeProjectId,
-          id: ThreadId.make("local-same-project"),
-          title: "Search polish",
-          updatedAt: "2026-03-10T00:00:00.000Z",
-          latestUserMessageAt: "2026-03-10T00:00:00.000Z",
-        }),
-      ],
-      activeThread: {
-        environmentId: LOCAL_ENVIRONMENT_ID,
-        id: ThreadId.make("current"),
-        projectId: activeProjectId,
-      },
-      projectByKey: new Map(),
-      icon: null,
-      runThread: async () => undefined,
-    });
-
-    const groups = filterCommandPaletteGroups({
-      activeGroups: [],
-      query: "search polish",
-      isInSubmenu: false,
-      projectSearchItems: [],
-      threadSearchItems: items,
-      now: Date.parse("2026-03-20T00:00:00.000Z"),
-    });
-
-    expect(groups[0]?.items.map((item) => item.value)).toEqual([
-      "thread:environment-local:local-same-project",
-      "thread:environment-local:local-other-project",
-      "thread:environment-remote:remote",
-    ]);
   });
 
   it("strips home-directory prefixes from project search terms while preserving description", () => {

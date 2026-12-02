@@ -22,7 +22,6 @@ import {
   filterSearchableThreads,
   threadSearchMatchKey,
   threadSearchSubject,
-  type ThreadSearchContext,
 } from "@t3tools/client-runtime/state/thread-search";
 import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@t3tools/shared/paletteSearch";
 import {
@@ -773,7 +772,6 @@ export function buildThreadListV2Items(input: {
   readonly matchedThreadKeys?: ReadonlySet<string>;
   readonly projectTitleByKey?: ReadonlyMap<string, string>;
   readonly environmentLabelById?: ReadonlyMap<EnvironmentId, string>;
-  readonly searchContext?: ThreadSearchContext;
   readonly settlementEnvironmentIds?: ReadonlySet<EnvironmentId>;
   readonly snoozeEnvironmentIds?: ReadonlySet<EnvironmentId>;
   readonly settledLimit?: number;
@@ -837,7 +835,6 @@ export function buildThreadListV2Items(input: {
               thread,
               input.projectTitleByKey?.get(`${thread.environmentId}:${thread.projectId}`) ?? null,
               input.environmentLabelById?.get(thread.environmentId) ?? null,
-              input.searchContext,
             ),
             nowMs,
             {

@@ -132,8 +132,10 @@ it("asks environments that omit older settled threads for their rows, with the c
     labelPrefix: "test:thread-search",
   });
   const registry = AtomRegistry.make();
+  const projectA = ProjectId.make("project-a");
+  const projectB = ProjectId.make("project-b");
   const scope = {
-    projectIds: [ProjectId.make("project-a")],
+    projectIdsByEnvironment: { [envA]: [projectA], [envB]: [projectB] },
     environmentLabels: { [envA]: "Laptop" },
   };
 
@@ -149,7 +151,7 @@ it("asks environments that omit older settled threads for their rows, with the c
       {
         query: "ui",
         olderSettledBefore: "2026-10-01T00:00:00.000Z",
-        projectIds: scope.projectIds,
+        projectIds: [projectA],
         environmentLabel: "Laptop",
         titlesOnly: true,
       },
@@ -161,7 +163,7 @@ it("asks environments that omit older settled threads for their rows, with the c
   inputs.length = 0;
   // Message hits stay in the caller's projects without an older settled cut too.
   registry.get(search.results(makeThreadSearchKey([envB], "needle", scope)));
-  expect(inputs).toEqual([[envB, { query: "needle", projectIds: scope.projectIds }]]);
+  expect(inputs).toEqual([[envB, { query: "needle", projectIds: [projectB] }]]);
 
   registry.dispose();
 });
@@ -330,7 +332,7 @@ it("filters out subagents, remote delegates, side chats, workflow steps, archive
   expect(filterSearchableThreads(threads).map((thread) => thread.id)).toEqual(["ok"]);
 });
 
-it("skips environments outside projectIdsByEnvironment and intersects with flat projectIds", () => {
+it("skips environments outside projectIdsByEnvironment", () => {
   const envC = EnvironmentId.make("env-c");
   const projA = ProjectId.make("proj-a");
   const projB = ProjectId.make("proj-b");
@@ -357,18 +359,6 @@ it("skips environments outside projectIdsByEnvironment and intersects with flat 
       ),
     );
     expect(inputs).toEqual([[envA, { query: "compaction", projectIds: [projA, projB] }]]);
-
-    // If flat projectIds is also passed, per-environment filters stay inside it.
-    inputs.length = 0;
-    registry.get(
-      search.results(
-        makeThreadSearchKey([envA, envB, envC], "compaction", {
-          projectIds: [projA],
-          projectIdsByEnvironment,
-        }),
-      ),
-    );
-    expect(inputs).toEqual([[envA, { query: "compaction", projectIds: [projA] }]]);
   } finally {
     registry.dispose();
   }
@@ -395,9 +385,7 @@ it("reranks freely while nextShownOrder is unlocked, then locks on settlement", 
   expect(locked.keys[10]).toBe("c0");
 });
 
-it("marks untouched automated threads, settled/pinned flags, and active context affinity in subjects", () => {
-  const projActive = ProjectId.make("proj-active");
-  const projOther = ProjectId.make("proj-other");
+it("marks untouched automated threads and settled/pinned flags in subjects", () => {
   const base = {
     environmentId: envA,
     id: ThreadId.make("thread-flags"),
@@ -408,18 +396,14 @@ it("marks untouched automated threads, settled/pinned flags, and active context 
     latestUserMessageAt: "2026-10-01T00:05:00.000Z",
     latestUserAuthoredMessageAt: null,
     opens: null,
-    projectId: projActive,
+    projectId: ProjectId.make("proj-active"),
     settledOverride: "settled" as const,
     pinnedAt: "2026-10-02T00:00:00.000Z",
   };
-  const sameProject = threadSearchSubject(base, "App", "Laptop", {
-    activeEnvironmentId: envA,
-    activeProjectId: projActive,
-  });
-  expect(sameProject.untouchedAutomated).toBe(true);
-  expect(sameProject.settled).toBe(true);
-  expect(sameProject.pinned).toBe(true);
-  expect(sameProject.contextAffinity).toBe(2);
+  const subject = threadSearchSubject(base, "App", "Laptop");
+  expect(subject.untouchedAutomated).toBe(true);
+  expect(subject.settled).toBe(true);
+  expect(subject.pinned).toBe(true);
 
   // An empty brand-new thread or a human-authored thread is not marked untouched automated.
   expect(
@@ -432,16 +416,4 @@ it("marks untouched automated threads, settled/pinned flags, and active context 
       "Laptop",
     ).untouchedAutomated,
   ).toBeUndefined();
-
-  const sameEnv = threadSearchSubject(base, "App", "Laptop", {
-    activeEnvironmentId: envA,
-    activeProjectId: projOther,
-  });
-  expect(sameEnv.contextAffinity).toBe(1);
-
-  const otherEnv = threadSearchSubject(base, "App", "Laptop", {
-    activeEnvironmentId: envB,
-    activeProjectId: projActive,
-  });
-  expect(otherEnv.contextAffinity).toBeUndefined();
 });

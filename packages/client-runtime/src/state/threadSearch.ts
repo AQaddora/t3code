@@ -1,6 +1,5 @@
 import {
   EnvironmentId,
-  isDelegatedAppThread,
   isListedThreadLineage,
   OrchestrationSearchThreadsInput,
   ProjectId,
@@ -96,11 +95,8 @@ export function filterSearchableThreads<
     (thread) =>
       thread.archivedAt === null &&
       thread.handoff?.state !== "departed" &&
-      isListedThreadLineage(thread.lineage) &&
-      !isDelegatedAppThread({
-        lineage: thread.lineage,
-        ...(thread.delegatedFrom == null ? {} : { delegatedFrom: thread.delegatedFrom }),
-      }),
+      thread.delegatedFrom == null &&
+      isListedThreadLineage(thread.lineage),
   );
 }
 
@@ -110,7 +106,6 @@ export function filterSearchableThreads<
  * environments, which its own ranking matches, and whether to skip message search.
  */
 export const ThreadSearchScope = Schema.Struct({
-  projectIds: Schema.optionalKey(Schema.Array(ProjectId)),
   /** Per-environment project filter; environments absent from this map are skipped. */
   projectIdsByEnvironment: Schema.optionalKey(
     Schema.Record(Schema.String, Schema.Array(ProjectId)),
@@ -198,7 +193,6 @@ export function createThreadSearchResultsAtomFamily<E>(options: {
       // The server needs a word of three or more letters to match messages.
       const searchMessages =
         scope.titlesOnly !== true && messageSearchTokens(query).long.length > 0;
-      const flatProjectIds = scope.projectIds === undefined ? null : new Set(scope.projectIds);
       const matches: EnvironmentThreadSearchMatch[] = [];
       const rows: Array<ThreadSearchResultsState["rows"][number]> = [];
       let isLoading = false;
@@ -211,15 +205,9 @@ export function createThreadSearchResultsAtomFamily<E>(options: {
           : null;
         if (!searchMessages && before === null) continue;
         const label = scope.environmentLabels?.[environmentId];
-        let envProjectIds: ReadonlyArray<ProjectId> | undefined;
-        if (scope.projectIdsByEnvironment !== undefined) {
-          const perEnv = scope.projectIdsByEnvironment[environmentId];
-          if (perEnv === undefined || perEnv.length === 0) continue;
-          envProjectIds =
-            flatProjectIds === null ? perEnv : perEnv.filter((id) => flatProjectIds.has(id));
-          if (envProjectIds.length === 0) continue;
-        } else {
-          envProjectIds = scope.projectIds;
+        const envProjectIds = scope.projectIdsByEnvironment?.[environmentId];
+        if (scope.projectIdsByEnvironment !== undefined && (envProjectIds?.length ?? 0) === 0) {
+          continue;
         }
         const result = get(
           options.getSearchAtom(environmentId, {
@@ -302,11 +290,6 @@ export type ThreadSearchShell = Pick<
     >
   >;
 
-export interface ThreadSearchContext {
-  readonly activeEnvironmentId?: EnvironmentId | null;
-  readonly activeProjectId?: ProjectId | null;
-}
-
 /**
  * What the web and mobile palettes rank a thread shell by. Pass the
  * environment label only when there are two or more environments.
@@ -315,34 +298,21 @@ export function threadSearchSubject(
   thread: ThreadSearchShell,
   projectTitle: string | null | undefined,
   environmentLabel?: string | null,
-  context?: ThreadSearchContext,
 ): ThreadSearchSubject {
-  const activeEnvironmentId = context?.activeEnvironmentId ?? null;
-  const activeProjectId = context?.activeProjectId ?? null;
   // A keystroke ranks the same shells again, so a subject is built once per shell.
   const cached = subjectCache.get(thread);
   if (
     cached !== undefined &&
     cached.projectTitle === projectTitle &&
     cached.environmentLabel === environmentLabel &&
-    cached.activeEnvironmentId === activeEnvironmentId &&
-    cached.activeProjectId === activeProjectId &&
     cached.opensVersion === localThreadOpensVersion
   ) {
     return cached.subject;
   }
-  const subject = buildThreadSearchSubject(
-    thread,
-    projectTitle,
-    environmentLabel,
-    activeEnvironmentId,
-    activeProjectId,
-  );
+  const subject = buildThreadSearchSubject(thread, projectTitle, environmentLabel);
   subjectCache.set(thread, {
     projectTitle,
     environmentLabel,
-    activeEnvironmentId,
-    activeProjectId,
     opensVersion: localThreadOpensVersion,
     subject,
   });
@@ -354,8 +324,6 @@ const subjectCache = new WeakMap<
   {
     readonly projectTitle: string | null | undefined;
     readonly environmentLabel: string | null | undefined;
-    readonly activeEnvironmentId: EnvironmentId | null;
-    readonly activeProjectId: ProjectId | null;
     readonly opensVersion: number;
     readonly subject: ThreadSearchSubject;
   }
@@ -365,8 +333,6 @@ function buildThreadSearchSubject(
   thread: ThreadSearchShell,
   projectTitle: string | null | undefined,
   environmentLabel: string | null | undefined,
-  activeEnvironmentId: EnvironmentId | null,
-  activeProjectId: ProjectId | null,
 ): ThreadSearchSubject {
   const activityAt = getThreadSortTimestamp(thread, "updated_at");
   const localOpenedAt = localThreadOpens.get(`${thread.environmentId}:${thread.id}`) ?? 0;
@@ -388,12 +354,6 @@ function buildThreadSearchSubject(
     thread.latestUserMessageAt !== null &&
     thread.latestUserAuthoredMessageAt === null &&
     opens === null;
-  const contextAffinity =
-    activeEnvironmentId !== null && thread.environmentId === activeEnvironmentId
-      ? activeProjectId !== null && thread.projectId === activeProjectId
-        ? 2
-        : 1
-      : 0;
   return {
     id: thread.id,
     title: thread.title,
@@ -406,7 +366,6 @@ function buildThreadSearchSubject(
     ...(untouchedAutomated ? { untouchedAutomated: true } : {}),
     ...(thread.settledOverride === "settled" ? { settled: true } : {}),
     ...(thread.pinnedAt != null ? { pinned: true } : {}),
-    ...(contextAffinity > 0 ? { contextAffinity } : {}),
   };
 }
 

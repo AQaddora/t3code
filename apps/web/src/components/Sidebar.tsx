@@ -45,7 +45,6 @@ import {
   threadSearchMatchKey,
   threadSearchSubject,
   type ShownOrder,
-  type ThreadSearchContext,
 } from "@t3tools/client-runtime/state/thread-search";
 import { foldSearchQuery, rankMessageMatches } from "@t3tools/shared/paletteSearch";
 import { findForMessageMatch, openThreadFindOnQuery } from "./chat/threadFindStore";
@@ -1436,13 +1435,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const searchCandidates = isSearchingThreads
     ? filterSearchableThreads(searchableThreads)
     : searchableThreads;
-  const routeThread = routeThreadKey === null ? undefined : threadByKey.get(routeThreadKey);
-  const activeSearchContext: ThreadSearchContext | undefined = routeThreadRef
-    ? {
-        activeEnvironmentId: routeThreadRef.environmentId,
-        activeProjectId: routeThread?.projectId ?? null,
-      }
-    : undefined;
   const searchProjectTitleOf = (thread: EnvironmentThreadShell) => {
     const project = projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
     return project && !project.isScratch ? project.title : null;
@@ -1472,7 +1464,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   thread,
                   searchProjectTitleOf(thread),
                   searchEnvironmentLabelOf?.(thread),
-                  activeSearchContext,
                 )
               : undefined;
           },
@@ -1505,7 +1496,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         ...(searchEnvironmentLabelOf === undefined
           ? {}
           : { environmentLabelOf: searchEnvironmentLabelOf }),
-        ...(activeSearchContext === undefined ? {} : { context: activeSearchContext }),
       },
     );
   // Keep the unvirtualized sidebar search list bounded when a query matches a large project name.

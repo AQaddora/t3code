@@ -19,7 +19,6 @@ import { defaultAnimateLayoutChanges, type AnimateLayoutChanges } from "@dnd-kit
 import {
   threadSearchMatchKey,
   threadSearchSubject,
-  type ThreadSearchContext,
   type ThreadSearchShell,
 } from "@t3tools/client-runtime/state/thread-search";
 import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@t3tools/shared/paletteSearch";
@@ -1163,7 +1162,6 @@ const EMPTY_CONTENT_MATCH_KEYS: ReadonlySet<string> = new Set<string>();
 export interface SidebarThreadSearchOptions<T> {
   readonly projectTitleOf?: (thread: T) => string | null | undefined;
   readonly environmentLabelOf?: (thread: T) => string | null | undefined;
-  readonly context?: ThreadSearchContext;
 }
 
 /**
@@ -1192,7 +1190,6 @@ export function searchSidebarThreads<
         thread,
         searchOptions?.projectTitleOf?.(thread) ?? null,
         searchOptions?.environmentLabelOf?.(thread),
-        searchOptions?.context,
       ),
       now,
       {

@@ -649,17 +649,6 @@ const NON_ASCII = /[\u0080-\uffff]/;
 // A message token shorter than this must start a word: "fts" is not in "drafts".
 const MESSAGE_WORD_START_LENGTH = 4;
 const MESSAGE_PREFIX = 0.8;
-const CODE_BLOCK_DUMP_PENALTY = 0.02;
-
-/**
- * Demotes an assistant match that only appears inside a large fenced code block
- * without colliding with real match tiers (1.25 / 1.1 / 1.05 / 1.0 / 0.9 / 0.8).
- */
-export function dampCodeBlockQuality(quality: number): number {
-  return quality > MESSAGE_PREFIX
-    ? Math.max(MESSAGE_PREFIX, Number((quality - CODE_BLOCK_DUMP_PENALTY).toFixed(2)))
-    : quality;
-}
 
 function startsWordAt(text: string, index: number): boolean {
   const character = text[index]!;
@@ -752,68 +741,6 @@ export interface MessageMatch {
   readonly quality: number;
   /** Where a snippet should start to show the match. */
   readonly offset: number;
-}
-
-const FENCE_OPEN = /^[ ]{0,3}(`{3,}|~{3,})/;
-
-/**
- * Masks the bodies of fenced Markdown code blocks whose body length is at least
- * `minBodyChars` with spaces so surrounding prose and opening fence info strings
- * keep their exact character offsets. Returns `null` when no block qualifies.
- */
-export function maskLargeFencedCodeBlocks(text: string, minBodyChars: number): string | null {
-  if (text.length < minBodyChars || (!text.includes("```") && !text.includes("~~~"))) {
-    return null;
-  }
-  const spans: Array<{ readonly start: number; readonly end: number }> = [];
-  let fenceChar = "";
-  let fenceLength = 0;
-  let bodyStart = -1;
-  let lineStart = 0;
-  while (lineStart < text.length) {
-    const newline = text.indexOf("\n", lineStart);
-    const lineEnd = newline === -1 ? text.length : newline;
-    const line = text.slice(lineStart, lineEnd);
-    if (fenceLength === 0) {
-      const opened = FENCE_OPEN.exec(line);
-      if (opened) {
-        const marker = opened[1]!;
-        // Backtick info strings cannot contain backticks in CommonMark.
-        if (marker[0] !== "`" || !line.slice(opened[0].length).includes("`")) {
-          fenceChar = marker[0]!;
-          fenceLength = marker.length;
-          bodyStart = newline === -1 ? text.length : newline + 1;
-        }
-      }
-    } else {
-      const trimmed = line.replace(/^[ ]{0,3}/, "").trimEnd();
-      if (
-        trimmed.length >= fenceLength &&
-        trimmed[0] === fenceChar &&
-        trimmed.replaceAll(fenceChar, "").length === 0
-      ) {
-        if (lineStart - bodyStart >= minBodyChars) {
-          spans.push({ start: bodyStart, end: lineStart });
-        }
-        fenceChar = "";
-        fenceLength = 0;
-        bodyStart = -1;
-      }
-    }
-    if (newline === -1) break;
-    lineStart = lineEnd + 1;
-  }
-  if (fenceLength > 0 && bodyStart !== -1 && text.length - bodyStart >= minBodyChars) {
-    spans.push({ start: bodyStart, end: text.length });
-  }
-  if (spans.length === 0) return null;
-  let masked = "";
-  let cursor = 0;
-  for (const span of spans) {
-    masked += text.slice(cursor, span.start) + " ".repeat(span.end - span.start);
-    cursor = span.end;
-  }
-  return masked + text.slice(cursor);
 }
 
 /**
@@ -1114,8 +1041,6 @@ export interface ThreadSearchSubject {
   /** Active and pinned threads break ties ahead of settled ones. */
   readonly settled?: boolean;
   readonly pinned?: boolean;
-  /** Gentle tie-break affinity for the active environment (1) or project+environment (2). */
-  readonly contextAffinity?: number;
 }
 
 // Use reorders matches of about the same quality but never turns a mid-word
@@ -1124,7 +1049,6 @@ const USE_BOOST_LIMIT = 2.5;
 const UNTOUCHED_AUTOMATED_BOOST = 0.65;
 const PINNED_BOOST = 0.15;
 const SETTLED_PENALTY = 0.15;
-const CONTEXT_AFFINITY_STEP = 0.08;
 
 /**
  * How much use lifts a thread: 1 for a stale, never-opened thread, about 2 for
@@ -1141,8 +1065,7 @@ function threadUsageBoost(thread: ThreadSearchSubject, now: number): number {
     : 0;
   const lifecycle =
     (thread.pinned === true ? PINNED_BOOST : 0) - (thread.settled === true ? SETTLED_PENALTY : 0);
-  const affinity = Math.max(0, Math.min(2, thread.contextAffinity ?? 0)) * CONTEXT_AFFINITY_STEP;
-  return Math.min(USE_BOOST_LIMIT, 1 + recency + 0.5 * Math.log2(1 + opens) + lifecycle + affinity);
+  return Math.min(USE_BOOST_LIMIT, 1 + recency + 0.5 * Math.log2(1 + opens) + lifecycle);
 }
 
 const REFERENCE_PREFIX_MIN = 8;

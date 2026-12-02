@@ -1,5 +1,4 @@
 import {
-  isDelegatedAppThread,
   isListedThreadLineage,
   type EnvironmentId,
   type EnvironmentMachineKind,
@@ -97,22 +96,14 @@ export function matchComposerThreadItems(
       !(shell.environmentId === input.environmentId && shell.id === input.excludeThreadId) &&
       shell.archivedAt === null &&
       shell.handoff?.state !== "departed" &&
-      !isDelegatedAppThread({
-        lineage: shell.lineage,
-        ...(shell.delegatedFrom == null ? {} : { delegatedFrom: shell.delegatedFrom }),
-      }) &&
+      shell.delegatedFrom == null &&
       (isListedThreadLineage(shell.lineage) || isOwnSideChat(shell)),
   );
   return rankSearchItems(candidates, (shell, options) =>
-    scoreThreadSearch(
-      query,
-      threadSearchSubject(shell, null, undefined, { activeEnvironmentId: input.environmentId }),
-      input.now,
-      {
-        ...options,
-        picks: false,
-      },
-    ),
+    scoreThreadSearch(query, threadSearchSubject(shell, null), input.now, {
+      ...options,
+      picks: false,
+    }),
   )
     .slice(0, COMPOSER_THREAD_RESULT_LIMIT)
     .map(({ item: shell }) => {

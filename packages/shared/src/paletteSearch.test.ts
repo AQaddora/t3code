@@ -1,10 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  dampCodeBlockQuality,
   findSearchTokenRanges,
   foldSearchQuery,
-  maskLargeFencedCodeBlocks,
   pickedQuery,
   projectSearchPathTerm,
   rankMessageMatches,
@@ -654,46 +652,16 @@ describe("rankMessageMatches", () => {
   });
 });
 
-describe("lifecycle, automated-thread demotion, and multi-env scope helpers", () => {
-  it("demotes untouched automated threads and breaks equal ties by active, pinned, and affinity", () => {
+describe("lifecycle, automated-thread demotion, and project path helpers", () => {
+  it("demotes untouched automated threads and breaks equal ties by pinned and settled state", () => {
     expect(
       rankTitles("triage", [
         thread("Daily triage run", { activityAt: NOW, untouchedAutomated: true }),
         thread("Triage older settled", { activityAt: NOW - 2 * DAY, settled: true }),
-        thread("Triage active other env", { activityAt: NOW - 2 * DAY }),
-        thread("Triage active current env", { activityAt: NOW - 2 * DAY, contextAffinity: 1 }),
+        thread("Triage active", { activityAt: NOW - 2 * DAY }),
         thread("Triage pinned", { activityAt: NOW - 2 * DAY, pinned: true }),
       ]),
-    ).toEqual([
-      "Triage pinned",
-      "Triage active current env",
-      "Triage active other env",
-      "Triage older settled",
-      "Daily triage run",
-    ]);
-  });
-
-  it("masks only large fenced code block bodies while preserving offsets and fence info strings", () => {
-    const shortSnippet = "```bash\nredis-cli ping\n```\n\n" + "Long prose. ".repeat(140);
-    expect(maskLargeFencedCodeBlocks(shortSnippet, 800)).toBeNull();
-
-    const bigBody = `${"const line = 1;\n".repeat(60)}const redis = true;\n`;
-    const withProse = `\`\`\`redis\n${bigBody}\`\`\`\nRedis is configured.`;
-    const masked = maskLargeFencedCodeBlocks(withProse, 800);
-    expect(masked).not.toBeNull();
-    expect(masked!.length).toBe(withProse.length);
-    // Fence info string and trailing prose stay intact at their original offsets.
-    expect(masked!.slice(0, 8)).toBe("```redis");
-    const proseOffset = withProse.indexOf("Redis is configured.");
-    expect(masked!.slice(proseOffset)).toBe("Redis is configured.");
-    expect(masked!.includes("const redis")).toBe(false);
-
-    // Damped qualities stay distinct from every real tier and never drop below prefix.
-    expect(dampCodeBlockQuality(1.25)).toBe(1.23);
-    expect(dampCodeBlockQuality(1.1)).toBe(1.08);
-    expect(dampCodeBlockQuality(1.05)).toBe(1.03);
-    expect(dampCodeBlockQuality(1)).toBe(0.98);
-    expect(dampCodeBlockQuality(0.8)).toBe(0.8);
+    ).toEqual(["Triage pinned", "Triage active", "Triage older settled", "Daily triage run"]);
   });
 
   it("trims home directory prefixes from project search paths without leaking usernames or dropping middle folders", () => {
