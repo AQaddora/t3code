@@ -15438,7 +15438,25 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
                 } else if (!reusedLiveQuery && context.nativeWakeStarted && !turnInput.resume) {
                   // The process that started this partial wake already exited or was replaced;
-                  // a fresh idle query will never emit its missing result frame.
+                  // settle replayed tasks without asking the fresh idle query to stop them.
+                  for (const [taskId, subagent] of yield* Ref.get(sessionSubagentsByTaskId)) {
+                    if (
+                      subagent.task.status !== "running" ||
+                      subagent.task.runId !== context.input.runId
+                    ) {
+                      continue;
+                    }
+                    yield* updateClaudeSubagentNode({
+                      context,
+                      taskId,
+                      status: "cancelled",
+                      processExited: true,
+                      onlyIfRunningInRun: context.input.runId,
+                    });
+                  }
+                  yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
+                    status: "idle",
+                  });
                   const completedAt = yield* DateTime.now;
                   yield* finalizeActiveTurn({ context, status: "interrupted", completedAt });
                   if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
@@ -16323,7 +16341,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             function* ({ providerThread, taskIds, awaited }) {
               const requestedNativeThreadId = providerThread.nativeThreadRef?.nativeId;
               if (requestedNativeThreadId == null) return { matched: [] };
-              const nativeThreadId = liveNativeThreadId(
+              const nativeThreadId = originNativeThreadId(
                 yield* Ref.get(queryContext),
                 requestedNativeThreadId,
               );
