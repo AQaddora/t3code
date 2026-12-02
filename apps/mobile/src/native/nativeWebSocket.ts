@@ -10,6 +10,35 @@ type SocketListener = Parameters<Socket.WebSocketLike["addEventListener"]>[1];
 /** A platform socket that keeps the HTTP status of a refused upgrade, which a browser's hides. */
 export interface WebSocketWithUpgradeStatus extends Socket.WebSocketLike {
   readonly upgradeStatus?: number | undefined;
+  readonly earlyClaimed?: boolean | undefined;
+  readonly sentBootstrapFrames?: number | undefined;
+  readonly sentBootstrapFramePayloads?: ReadonlyArray<string> | undefined;
+  readonly bufferOverflowed?: boolean | undefined;
+  readonly bufferedMessages?: ReadonlyArray<EarlyBufferedMessage> | undefined;
+}
+
+/** How the socket opened at process start fared. Times are milliseconds before the call. */
+export interface EarlyConnectionStatus {
+  readonly outcome:
+    | "none"
+    | "pending"
+    | "claimed"
+    | "mismatch"
+    | "refused"
+    | "closed"
+    | "timeout"
+    | "forgotten"
+    | "overflow";
+  readonly startedMsAgo?: number;
+  readonly openedMsAgo?: number;
+  readonly sentBootstrapFrames?: number;
+  readonly bufferOverflowed?: boolean;
+}
+
+export interface EarlyBufferedMessage {
+  readonly type: "text" | "binary";
+  /** UTF-8 string for `"text"`, base64-encoded bytes for `"binary"`. */
+  readonly data: string;
 }
 
 /** React Native's WebSocket, unlike a browser's, takes upgrade headers as a third argument. */
@@ -32,6 +61,10 @@ export function hasMatchingEarlySocket(
 export function setLaunchHint(_hint: string): void {}
 
 export function forgetLaunchHint(_environmentId: string): void {}
+
+export function earlyConnectionStatus(): EarlyConnectionStatus | undefined {
+  return undefined;
+}
 
 export function openWithHeaders(
   url: string,

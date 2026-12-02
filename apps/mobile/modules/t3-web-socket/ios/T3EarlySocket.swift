@@ -22,6 +22,15 @@ public final class T3EarlySocketSubscriber: ExpoAppDelegateSubscriber {
   // Under the scene life cycle the app is still in the background at didFinishLaunching, so a
   // background launch shows only here: it never comes to the foreground soon after.
   public func applicationWillEnterForeground(_ application: UIApplication) {
+    startIfFreshLaunch()
+  }
+
+  // Non-scene cold launches fire applicationDidBecomeActive without applicationWillEnterForeground.
+  public func applicationDidBecomeActive(_ application: UIApplication) {
+    startIfFreshLaunch()
+  }
+
+  private func startIfFreshLaunch() {
     guard let launchedAt else { return }
     self.launchedAt = nil
     guard ProcessInfo.processInfo.systemUptime - launchedAt < 5 else { return }
@@ -55,6 +64,7 @@ struct EarlyClaimSnapshot {
   let closeCode: Int?
   let closeReason: String?
   let sentBootstrapFrames: Int
+  let sentBootstrapFramePayloads: [String]
   let bufferedMessages: [EarlyBufferedMessage]
   let bufferOverflowed: Bool
 }
@@ -146,7 +156,7 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
   private static let maxBootstrapFrames = 8
   private static let maxBootstrapFrameBytes = 64 * 1024
   private static let maxBufferedFrames = 512
-  private static let maxBufferedBytes = 2 * 1024 * 1024
+  private static let maxBufferedBytes = 4 * 1024 * 1024
 
   private let lock = NSLock()
   private let queue: OperationQueue = {
@@ -169,12 +179,12 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
   private var closeCode: Int?
   private var closeReason: String?
   private var sentBootstrapFrames = 0
+  private var sentBootstrapFramePayloads: [String] = []
   private var startedAt: TimeInterval?
   private var openedAt: TimeInterval?
   private var bufferedMessages: [EarlyBufferedMessage] = []
   private var bufferedBytes = 0
   private var bufferOverflowed = false
-  private var receivePausedByOverflow = false
   private var sink: ((T3EarlySocketEvent) -> Void)?
 
   // MARK: Hint
@@ -289,18 +299,32 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
     return scheme == "wss" || (scheme == "ws" && isLoopbackHost(host))
   }
 
+  private static func isValidBootstrapFrame(_ frame: String) -> Bool {
+    let trimmed = frame.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    let data = Data(frame.utf8)
+    guard data.count <= maxBootstrapFrameBytes else { return false }
+    guard
+      let object = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any],
+      let frameTag = object["_tag"] as? String,
+      frameTag == "Request",
+      let id = object["id"] as? String,
+      !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      let rpcTag = object["tag"] as? String,
+      !rpcTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else { return false }
+    return true
+  }
+
   private static func validateBootstrapFrames(_ frames: [String]?) -> [String] {
     guard let frames, !frames.isEmpty else { return [] }
     var valid: [String] = []
     valid.reserveCapacity(min(frames.count, maxBootstrapFrames))
     for frame in frames {
       guard valid.count < maxBootstrapFrames else { break }
-      let trimmed = frame.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !trimmed.isEmpty else { continue }
-      let data = Data(frame.utf8)
-      guard data.count <= maxBootstrapFrameBytes else { continue }
-      guard (try? JSONSerialization.jsonObject(with: data, options: [])) != nil else { continue }
-      valid.append(frame)
+      if isValidBootstrapFrame(frame) {
+        valid.append(frame)
+      }
     }
     return valid
   }
@@ -448,13 +472,24 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
 
   private struct ClaimResolution {
     let snapshot: EarlyClaimSnapshot?
-    let taskToResumeReceive: URLSessionWebSocketTask?
+    let sessionToInvalidate: URLSession?
+  }
+
+  private struct MessageResolution {
+    let liveSink: ((T3EarlySocketEvent) -> Void)?
+    let shouldContinue: Bool
+    let taskToCancel: URLSessionWebSocketTask?
     let sessionToInvalidate: URLSession?
   }
 
   private struct ReceiveFailureResolution {
     let liveSink: ((T3EarlySocketEvent) -> Void)?
     let taskToCancel: URLSessionWebSocketTask?
+    let sessionToInvalidate: URLSession?
+  }
+
+  private struct TerminationResolution {
+    let liveSink: ((T3EarlySocketEvent) -> Void)?
     let sessionToInvalidate: URLSession?
   }
 
@@ -468,17 +503,20 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
   ) -> EarlyClaimSnapshot? {
     let resolution = withLock { () -> ClaimResolution in
       jsBooted = true
-      guard outcome == "pending" else {
-        return ClaimResolution(snapshot: nil, taskToResumeReceive: nil, sessionToInvalidate: nil)
+      guard outcome == "pending", !bufferOverflowed else {
+        return ClaimResolution(snapshot: nil, sessionToInvalidate: nil)
       }
       guard matchesLocked(url: url, protocols: protocols, authorization: authorization) else {
         // Never abandon on mismatch: another environment on the same host may still claim it.
-        return ClaimResolution(snapshot: nil, taskToResumeReceive: nil, sessionToInvalidate: nil)
+        return ClaimResolution(snapshot: nil, sessionToInvalidate: nil)
       }
       outcome = "claimed"
+      self.bootstrapFrames = []
       let drainedMessages = bufferedMessages
       bufferedMessages = []
       bufferedBytes = 0
+      let sentPayloads = sentBootstrapFramePayloads
+      sentBootstrapFramePayloads = []
       let claimedTask = task
       let snapshot = EarlyClaimSnapshot(
         task: isClosed ? nil : claimedTask,
@@ -487,6 +525,7 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
         closeCode: closeCode,
         closeReason: closeReason,
         sentBootstrapFrames: sentBootstrapFrames,
+        sentBootstrapFramePayloads: sentPayloads,
         bufferedMessages: drainedMessages,
         bufferOverflowed: bufferOverflowed
       )
@@ -496,18 +535,12 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
         task = nil
         self.sink = nil
         self.authorization = ""
-        self.bootstrapFrames = []
-        return ClaimResolution(snapshot: snapshot, taskToResumeReceive: nil, sessionToInvalidate: existingSession)
+        return ClaimResolution(snapshot: snapshot, sessionToInvalidate: existingSession)
       }
       self.sink = sink
-      let resumeTask = receivePausedByOverflow ? claimedTask : nil
-      receivePausedByOverflow = false
-      return ClaimResolution(snapshot: snapshot, taskToResumeReceive: resumeTask, sessionToInvalidate: nil)
+      return ClaimResolution(snapshot: snapshot, sessionToInvalidate: nil)
     }
     resolution.sessionToInvalidate?.finishTasksAndInvalidate()
-    if let taskToResumeReceive = resolution.taskToResumeReceive {
-      receive(taskToResumeReceive)
-    }
     return resolution.snapshot
   }
 
@@ -565,9 +598,9 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
     sink = nil
     authorization = ""
     bootstrapFrames = []
+    sentBootstrapFramePayloads = []
     bufferedMessages = []
     bufferedBytes = 0
-    receivePausedByOverflow = false
     return (existingTask, existingSession)
   }
 
@@ -587,14 +620,12 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
   }
 
   private func handleMessage(_ message: URLSessionWebSocketTask.Message) -> Bool {
-    let (liveSink, shouldContinue) = withLock { () -> (((T3EarlySocketEvent) -> Void)?, Bool) in
+    let resolution = withLock { () -> MessageResolution in
       if let sink {
-        return (sink, true)
+        return MessageResolution(liveSink: sink, shouldContinue: true, taskToCancel: nil, sessionToInvalidate: nil)
       }
-      guard outcome == "pending", !isClosed else { return (nil, false) }
-      if bufferOverflowed {
-        receivePausedByOverflow = true
-        return (nil, false)
+      guard outcome == "pending", !isClosed, !bufferOverflowed else {
+        return MessageResolution(liveSink: nil, shouldContinue: false, taskToCancel: nil, sessionToInvalidate: nil)
       }
       let entry: EarlyBufferedMessage
       let byteCount: Int
@@ -606,21 +637,31 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
         entry = EarlyBufferedMessage(type: "binary", data: data.base64EncodedString())
         byteCount = data.count
       @unknown default:
-        return (nil, true)
+        return MessageResolution(liveSink: nil, shouldContinue: true, taskToCancel: nil, sessionToInvalidate: nil)
       }
       if bufferedMessages.count >= Self.maxBufferedFrames || bufferedBytes + byteCount > Self.maxBufferedBytes {
+        // task.receive already consumed this frame; drop the whole early socket rather than
+        // handing JS a truncated stream that would corrupt frame-part reassembly.
         bufferOverflowed = true
-        receivePausedByOverflow = true
-        return (nil, false)
+        outcome = "overflow"
+        let (existingTask, existingSession) = clearResourcesLocked()
+        return MessageResolution(
+          liveSink: nil,
+          shouldContinue: false,
+          taskToCancel: existingTask,
+          sessionToInvalidate: existingSession
+        )
       }
       bufferedMessages.append(entry)
       bufferedBytes += byteCount
-      return (nil, true)
+      return MessageResolution(liveSink: nil, shouldContinue: true, taskToCancel: nil, sessionToInvalidate: nil)
     }
-    if let liveSink {
+    if let liveSink = resolution.liveSink {
       liveSink(.message(message))
     }
-    return shouldContinue
+    resolution.taskToCancel?.cancel(with: .goingAway, reason: nil)
+    resolution.sessionToInvalidate?.finishTasksAndInvalidate()
+    return resolution.shouldContinue
   }
 
   private func handleReceiveFailure(_ error: Error, task failedTask: URLSessionWebSocketTask) {
@@ -669,19 +710,20 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
       if let sink {
         return sink
       }
-      guard outcome == "pending", !isClosed else { return nil }
+      guard outcome == "pending", !isClosed, !bufferOverflowed else { return nil }
       // Enqueue pipelined bootstrap frames while holding the lock so claim() sees the exact
-      // count and any post-claim JS send() cannot overtake them.
+      // payloads and any post-claim JS send() cannot overtake them.
       let frames = bootstrapFrames
       bootstrapFrames = []
-      sentBootstrapFrames = frames.count
       for frame in frames {
+        sentBootstrapFramePayloads.append(frame)
         webSocketTask.send(.string(frame)) { [weak self] error in
           if let error {
             self?.handleReceiveFailure(error, task: webSocketTask)
           }
         }
       }
+      sentBootstrapFrames = sentBootstrapFramePayloads.count
       return nil
     }
     liveSink?(.open)
@@ -693,12 +735,13 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
     didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
     reason: Data?
   ) {
-    let (liveSink, sessionToInvalidate) = withLock {
-      () -> (((T3EarlySocketEvent) -> Void)?, URLSession?) in
+    let resolution = withLock { () -> TerminationResolution in
       if let sink {
-        return (sink, self.session)
+        return TerminationResolution(liveSink: sink, sessionToInvalidate: self.session)
       }
-      guard outcome == "pending" else { return (nil, self.session) }
+      guard outcome == "pending" else {
+        return TerminationResolution(liveSink: nil, sessionToInvalidate: self.session)
+      }
       isClosed = true
       self.closeCode = closeCode.rawValue
       self.closeReason = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
@@ -706,15 +749,14 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
       self.session = nil
       self.task = nil
       self.bootstrapFrames = []
-      return (nil, existingSession)
+      return TerminationResolution(liveSink: nil, sessionToInvalidate: existingSession)
     }
-    liveSink?(.closed(closeCode, reason))
-    sessionToInvalidate?.finishTasksAndInvalidate()
+    resolution.liveSink?(.closed(closeCode, reason))
+    resolution.sessionToInvalidate?.finishTasksAndInvalidate()
   }
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-    let (liveSink, sessionToInvalidate) = withLock {
-      () -> (((T3EarlySocketEvent) -> Void)?, URLSession?) in
+    let resolution = withLock { () -> TerminationResolution in
       let existingSession = self.session ?? session
       if let sink {
         self.session = nil
@@ -722,7 +764,7 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
         self.sink = nil
         self.authorization = ""
         self.bootstrapFrames = []
-        return (sink, existingSession)
+        return TerminationResolution(liveSink: sink, sessionToInvalidate: existingSession)
       }
       if outcome == "pending" {
         if !isOpen {
@@ -742,10 +784,10 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
       } else {
         _ = clearResourcesLocked()
       }
-      return (nil, existingSession)
+      return TerminationResolution(liveSink: nil, sessionToInvalidate: existingSession)
     }
-    liveSink?(.completed(task, error))
-    sessionToInvalidate?.finishTasksAndInvalidate()
+    resolution.liveSink?(.completed(task, error))
+    resolution.sessionToInvalidate?.finishTasksAndInvalidate()
   }
 
   func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
@@ -757,6 +799,7 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate {
         self.bootstrapFrames = []
         if outcome != "pending" {
           self.authorization = ""
+          self.sentBootstrapFramePayloads = []
         }
       }
     }

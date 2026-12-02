@@ -25,6 +25,7 @@ export interface WebSocketWithUpgradeStatus extends Socket.WebSocketLike {
   readonly upgradeStatus?: number | undefined;
   readonly earlyClaimed?: boolean | undefined;
   readonly sentBootstrapFrames?: number | undefined;
+  readonly sentBootstrapFramePayloads?: ReadonlyArray<string> | undefined;
   readonly bufferOverflowed?: boolean | undefined;
   readonly bufferedMessages?: ReadonlyArray<EarlyBufferedMessage> | undefined;
 }
@@ -39,7 +40,8 @@ export interface EarlyConnectionStatus {
     | "refused"
     | "closed"
     | "timeout"
-    | "forgotten";
+    | "forgotten"
+    | "overflow";
   readonly startedMsAgo?: number;
   readonly openedMsAgo?: number;
   readonly sentBootstrapFrames?: number;
@@ -59,6 +61,7 @@ export interface EarlyConnectionClaim {
   readonly closeCode?: number | undefined;
   readonly closeReason?: string | undefined;
   readonly sentBootstrapFrames: number;
+  readonly sentBootstrapFramePayloads?: ReadonlyArray<string> | undefined;
   readonly bufferedMessages: ReadonlyArray<EarlyBufferedMessage>;
   readonly bufferOverflowed?: boolean | undefined;
 }
@@ -106,12 +109,20 @@ interface Listener {
   readonly once: boolean;
 }
 
+type PendingBufferedEntry =
+  | { readonly kind: "raw"; readonly message: EarlyBufferedMessage }
+  | { readonly kind: "decoded"; readonly data: string | Uint8Array };
+
 function decodeBufferedMessage(message: EarlyBufferedMessage): string | Uint8Array {
   if (message.type === "text") return message.data;
   return Result.match(Base64.decode(message.data), {
     onSuccess: (bytes) => bytes,
     onFailure: () => new Uint8Array(0),
   });
+}
+
+function decodePendingEntry(entry: PendingBufferedEntry): string | Uint8Array {
+  return entry.kind === "raw" ? decodeBufferedMessage(entry.message) : entry.data;
 }
 
 function normalizeClaim(raw: EarlyConnectionClaim | number | null): EarlyConnectionClaim | null {
@@ -122,6 +133,7 @@ function normalizeClaim(raw: EarlyConnectionClaim | number | null): EarlyConnect
       alreadyOpen: false,
       alreadyClosed: false,
       sentBootstrapFrames: 0,
+      sentBootstrapFramePayloads: [],
       bufferedMessages: [],
       bufferOverflowed: false,
     };
@@ -139,6 +151,7 @@ export class Connection implements WebSocketWithUpgradeStatus {
   readonly url: string;
   readonly earlyClaimed: boolean;
   readonly sentBootstrapFrames: number;
+  readonly sentBootstrapFramePayloads: ReadonlyArray<string> | undefined;
   readonly bufferOverflowed: boolean;
   readonly bufferedMessages: ReadonlyArray<EarlyBufferedMessage>;
   readyState: number = Connection.CONNECTING;
@@ -147,8 +160,14 @@ export class Connection implements WebSocketWithUpgradeStatus {
   readonly #id: number;
   readonly #sockets: Sockets;
   readonly #listeners = new Map<EventType, Array<Listener>>();
-  #pendingBuffered: Array<EarlyBufferedMessage> = [];
+  #pendingBuffered: Array<PendingBufferedEntry> = [];
+  #pendingError: NativeEvents["error"] | undefined;
   #pendingClose: NativeEvents["close"] | undefined;
+  #flushScheduled = false;
+  #messageListenerEverAttached = false;
+  #errorListenerEverAttached = false;
+  #closeListenerEverAttached = false;
+  #drainedManually = false;
   #closeDispatched = false;
 
   constructor(
@@ -173,11 +192,17 @@ export class Connection implements WebSocketWithUpgradeStatus {
     }
 
     if (claim !== null) {
+      const sentPayloads = Array.isArray(claim.sentBootstrapFramePayloads)
+        ? claim.sentBootstrapFramePayloads.filter(
+            (frame): frame is string => typeof frame === "string",
+          )
+        : [];
       this.earlyClaimed = true;
       this.sentBootstrapFrames = claim.sentBootstrapFrames;
+      this.sentBootstrapFramePayloads = Object.freeze([...sentPayloads]);
       this.bufferOverflowed = claim.bufferOverflowed === true;
       this.bufferedMessages = Object.freeze([...claim.bufferedMessages]);
-      this.#pendingBuffered = [...claim.bufferedMessages];
+      this.#pendingBuffered = claim.bufferedMessages.map((message) => ({ kind: "raw", message }));
 
       if (claim.alreadyOpen) {
         this.readyState = Connection.OPEN;
@@ -197,13 +222,10 @@ export class Connection implements WebSocketWithUpgradeStatus {
       } else {
         sockets.register(this.#id, this);
       }
-
-      if (this.#pendingBuffered.length > 0 || this.#pendingClose !== undefined) {
-        queueMicrotask(() => this.#flushBuffered());
-      }
     } else {
       this.earlyClaimed = false;
       this.sentBootstrapFrames = 0;
+      this.sentBootstrapFramePayloads = undefined;
       this.bufferOverflowed = false;
       this.bufferedMessages = Object.freeze([]);
       sockets.register(this.#id, this);
@@ -215,10 +237,20 @@ export class Connection implements WebSocketWithUpgradeStatus {
    * over microtask `"message"` events; prevents duplicate delivery on the microtask flush.
    */
   drainBufferedMessages(): ReadonlyArray<string | Uint8Array> {
+    this.#drainedManually = true;
     if (this.#pendingBuffered.length === 0) return [];
     const pending = this.#pendingBuffered;
     this.#pendingBuffered = [];
-    return pending.map(decodeBufferedMessage);
+    if (this.#pendingClose !== undefined && !this.#closeDispatched) {
+      this.readyState = Connection.CLOSED;
+    }
+    if (
+      (this.#pendingError !== undefined && this.#hasListeners("error")) ||
+      (this.#pendingClose !== undefined && this.#hasListeners("close"))
+    ) {
+      this.#scheduleFlush();
+    }
+    return pending.map(decodePendingEntry);
   }
 
   addEventListener(
@@ -230,6 +262,23 @@ export class Connection implements WebSocketWithUpgradeStatus {
     if (entries.some((entry) => entry.listener === listener)) return;
     entries.push({ listener, once: options?.once === true });
     this.#listeners.set(type, entries);
+
+    if (type === "message") {
+      this.#messageListenerEverAttached = true;
+      if (this.#pendingBuffered.length > 0) {
+        this.#scheduleFlush();
+      }
+    } else if (type === "error") {
+      this.#errorListenerEverAttached = true;
+      if (this.#pendingError !== undefined && this.#pendingBuffered.length === 0) {
+        this.#scheduleFlush();
+      }
+    } else if (type === "close") {
+      this.#closeListenerEverAttached = true;
+      if (this.#pendingClose !== undefined && this.#pendingBuffered.length === 0) {
+        this.#scheduleFlush();
+      }
+    }
   }
 
   removeEventListener(type: EventType, listener: (event: Socket.WebSocketEvent) => void): void {
@@ -257,9 +306,14 @@ export class Connection implements WebSocketWithUpgradeStatus {
   close(code = 1000, reason = ""): void {
     if (this.readyState >= Connection.CLOSING) return;
     this.#pendingBuffered = [];
+    this.#pendingError = undefined;
     this.readyState = Connection.CLOSING;
     if (this.#pendingClose === undefined) {
       this.#sockets.native.close(this.#id, code, reason);
+    } else if (this.#hasListeners("close")) {
+      this.#scheduleFlush();
+    } else {
+      this.readyState = Connection.CLOSED;
     }
   }
 
@@ -270,40 +324,115 @@ export class Connection implements WebSocketWithUpgradeStatus {
   }
 
   handleMessage(event: NativeEvents["message"]): void {
+    if (this.readyState !== Connection.OPEN) return;
+    if (
+      this.earlyClaimed &&
+      !this.#messageListenerEverAttached &&
+      !this.#drainedManually &&
+      !this.#hasListeners("message")
+    ) {
+      const data = event.text ?? event.data;
+      if (data !== undefined) {
+        this.#pendingBuffered.push({ kind: "decoded", data });
+      }
+      return;
+    }
     this.#flushBufferedMessages();
     if (this.readyState !== Connection.OPEN) return;
     this.#dispatch("message", { type: "message", data: event.text ?? event.data });
   }
 
   handleError(event: NativeEvents["error"]): void {
-    this.#flushBufferedMessages();
     if (this.readyState === Connection.CLOSED) return;
     if (this.readyState === Connection.CONNECTING) this.upgradeStatus = event.status;
+    if (this.#hasListeners("message")) {
+      this.#flushBufferedMessages();
+    }
+    if (
+      this.#pendingBuffered.length > 0 ||
+      (this.earlyClaimed && !this.#errorListenerEverAttached && !this.#hasListeners("error"))
+    ) {
+      this.#pendingError ??= event;
+      return;
+    }
     this.#dispatch("error", { type: "error", message: event.message });
   }
 
   handleClose(event: NativeEvents["close"]): void {
-    this.#flushBufferedMessages();
+    if (this.#closeDispatched) return;
+    if (this.#hasListeners("message")) {
+      this.#flushBufferedMessages();
+    }
+    if (this.#pendingBuffered.length > 0) {
+      this.#pendingClose ??= event;
+      this.#sockets.unregister(this.#id);
+      return;
+    }
+    if (this.#pendingError !== undefined && this.#hasListeners("error")) {
+      const pendingError = this.#pendingError;
+      this.#pendingError = undefined;
+      this.#dispatch("error", { type: "error", message: pendingError.message });
+    }
+    if (
+      this.earlyClaimed &&
+      this.readyState !== Connection.CLOSING &&
+      !this.#closeListenerEverAttached &&
+      !this.#hasListeners("close")
+    ) {
+      this.#pendingClose ??= event;
+      this.readyState = Connection.CLOSED;
+      this.#sockets.unregister(this.#id);
+      return;
+    }
     this.#pendingClose = undefined;
     this.#completeClose(event);
+  }
+
+  #hasListeners(type: EventType): boolean {
+    const entries = this.#listeners.get(type);
+    return entries !== undefined && entries.length > 0;
+  }
+
+  #scheduleFlush(): void {
+    if (this.#flushScheduled) return;
+    this.#flushScheduled = true;
+    queueMicrotask(() => {
+      this.#flushScheduled = false;
+      this.#flushBuffered();
+    });
   }
 
   #flushBufferedMessages(): void {
     if (this.#pendingBuffered.length === 0) return;
     const pending = this.#pendingBuffered;
     this.#pendingBuffered = [];
-    for (const message of pending) {
+    for (const entry of pending) {
       if (this.readyState !== Connection.OPEN) break;
-      this.#dispatch("message", { type: "message", data: decodeBufferedMessage(message) });
+      this.#dispatch("message", { type: "message", data: decodePendingEntry(entry) });
     }
   }
 
   #flushBuffered(): void {
-    this.#flushBufferedMessages();
+    if (this.#pendingBuffered.length > 0 && this.#hasListeners("message")) {
+      this.#flushBufferedMessages();
+    }
+    if (this.#pendingBuffered.length > 0) return;
+
+    if (this.#pendingError !== undefined && this.#hasListeners("error")) {
+      const pendingError = this.#pendingError;
+      this.#pendingError = undefined;
+      this.#dispatch("error", { type: "error", message: pendingError.message });
+    }
+
     if (this.#pendingClose !== undefined) {
-      const pendingClose = this.#pendingClose;
-      this.#pendingClose = undefined;
-      this.#completeClose(pendingClose);
+      if (this.#hasListeners("close")) {
+        const pendingClose = this.#pendingClose;
+        this.#pendingClose = undefined;
+        this.#completeClose(pendingClose);
+      } else {
+        this.readyState = Connection.CLOSED;
+        this.#sockets.unregister(this.#id);
+      }
     }
   }
 

@@ -181,6 +181,7 @@ public final class T3WebSocketModule: Module {
       "alreadyOpen": snapshot.alreadyOpen,
       "alreadyClosed": snapshot.alreadyClosed,
       "sentBootstrapFrames": snapshot.sentBootstrapFrames,
+      "sentBootstrapFramePayloads": snapshot.sentBootstrapFramePayloads,
       "bufferedMessages": snapshot.bufferedMessages.map(\.dictionary),
       "bufferOverflowed": snapshot.bufferOverflowed,
     ]

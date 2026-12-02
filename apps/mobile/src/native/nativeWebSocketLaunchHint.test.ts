@@ -133,19 +133,45 @@ describe("launchHintFor", () => {
     ).toBeNull();
   });
 
-  it("filters malformed bootstrapFrames and enforces the max 8 frame cap", () => {
-    const oversized = JSON.stringify({ data: "x".repeat(MAX_LAUNCH_HINT_BOOTSTRAP_FRAME_BYTES) });
+  it("filters malformed, array, non-Request, and incomplete bootstrapFrames and enforces the max 8 frame cap", () => {
+    const oversized = JSON.stringify({
+      _tag: "Request",
+      id: "oversized",
+      tag: "subscribeShell",
+      payload: { data: "x".repeat(MAX_LAUNCH_HINT_BOOTSTRAP_FRAME_BYTES) },
+    });
     const manyValid = Array.from({ length: MAX_LAUNCH_HINT_BOOTSTRAP_FRAMES + 4 }, (_, index) =>
-      JSON.stringify({ _tag: "Request", id: String(index), tag: "subscribeShell" }),
+      JSON.stringify({ _tag: "Request", id: `boot:${index}`, tag: "subscribeShell" }),
     );
-    const mixed = ["", "   ", "not-json", "123", '"primitive"', "null", oversized, ...manyValid];
+    const invalidFrames = [
+      "",
+      "   ",
+      "not-json",
+      "123",
+      '"primitive"',
+      "null",
+      "[]",
+      JSON.stringify([{ _tag: "Request", id: "boot:arr", tag: "subscribeShell" }]),
+      JSON.stringify({ _tag: "Ping", id: "boot:ping", tag: "subscribeShell" }),
+      JSON.stringify({ id: "boot:notag", tag: "subscribeShell" }),
+      JSON.stringify({ _tag: "Request", tag: "subscribeShell" }),
+      JSON.stringify({ _tag: "Request", id: "", tag: "subscribeShell" }),
+      JSON.stringify({ _tag: "Request", id: "   ", tag: "subscribeShell" }),
+      JSON.stringify({ _tag: "Request", id: 123, tag: "subscribeShell" }),
+      JSON.stringify({ _tag: "Request", id: "boot:missing-rpc-tag" }),
+      JSON.stringify({ _tag: "Request", id: "boot:empty-rpc-tag", tag: "" }),
+      JSON.stringify({ _tag: "Request", id: "boot:ws-rpc-tag", tag: "  \t " }),
+      JSON.stringify({ _tag: "Request", id: "boot:num-rpc-tag", tag: 42 }),
+      oversized,
+    ];
+    const mixed = [...invalidFrames, ...manyValid];
 
     const validated = validateBootstrapFrames(mixed);
     expect(validated).toHaveLength(MAX_LAUNCH_HINT_BOOTSTRAP_FRAMES);
     expect(validated).toEqual(manyValid.slice(0, MAX_LAUNCH_HINT_BOOTSTRAP_FRAMES));
 
     const hintWithOnlyInvalid = launchHintFor(bearer("https://host.example.test"), SOCKET_URL, {
-      bootstrapFrames: ["", "{invalid", "42"],
+      bootstrapFrames: invalidFrames,
     });
     expect(hintWithOnlyInvalid?.bootstrapFrames).toBeUndefined();
   });

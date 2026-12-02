@@ -77,6 +77,49 @@ const { FakeReactNativeWebSocket } = vi.hoisted(() => {
 });
 
 import * as NativeWebSocket from "./nativeWebSocket";
+import type * as NativeWebSocketIos from "./nativeWebSocket.ios";
+
+type SharedSurface = {
+  readonly supportsUpgradeHeaders: boolean;
+  readonly hasMatchingEarlySocket: (
+    url: string,
+    protocols: ReadonlyArray<string>,
+    authorization: string,
+  ) => boolean;
+  readonly setLaunchHint: (hint: string) => void;
+  readonly forgetLaunchHint: (environmentId: string) => void;
+  readonly earlyConnectionStatus: () => NativeWebSocket.EarlyConnectionStatus | undefined;
+  readonly layer: typeof NativeWebSocket.layer;
+};
+
+type _AssertDefaultMatchesShared = typeof NativeWebSocket extends SharedSurface ? true : never;
+type _AssertIosMatchesShared = typeof NativeWebSocketIos extends SharedSurface ? true : never;
+type _AssertUpgradeStatusParity =
+  NativeWebSocket.WebSocketWithUpgradeStatus extends NativeWebSocketIos.WebSocketWithUpgradeStatus
+    ? NativeWebSocketIos.WebSocketWithUpgradeStatus extends NativeWebSocket.WebSocketWithUpgradeStatus
+      ? true
+      : never
+    : never;
+type _AssertEarlyStatusParity =
+  NativeWebSocket.EarlyConnectionStatus extends NativeWebSocketIos.EarlyConnectionStatus
+    ? NativeWebSocketIos.EarlyConnectionStatus extends NativeWebSocket.EarlyConnectionStatus
+      ? true
+      : never
+    : never;
+type _AssertBufferedMessageParity =
+  NativeWebSocket.EarlyBufferedMessage extends NativeWebSocketIos.EarlyBufferedMessage
+    ? NativeWebSocketIos.EarlyBufferedMessage extends NativeWebSocket.EarlyBufferedMessage
+      ? true
+      : never
+    : never;
+
+const _parityAssertions: readonly [
+  _AssertDefaultMatchesShared,
+  _AssertIosMatchesShared,
+  _AssertUpgradeStatusParity,
+  _AssertEarlyStatusParity,
+  _AssertBufferedMessageParity,
+] = [true, true, true, true, true];
 
 describe("nativeWebSocket", () => {
   beforeEach(() => {
@@ -213,10 +256,21 @@ describe("nativeWebSocket", () => {
     }).pipe(Effect.provide(NativeWebSocket.layer)),
   );
 
-  it("reports hasMatchingEarlySocket as false on non-iOS", () => {
+  it("reports early socket helpers as no-ops on non-iOS with full iOS export parity", () => {
+    expect(_parityAssertions).toEqual([true, true, true, true, true]);
     expect(
       NativeWebSocket.hasMatchingEarlySocket("wss://host.example.test/ws", [], "Bearer token"),
     ).toBe(false);
+    expect(NativeWebSocket.earlyConnectionStatus()).toBeUndefined();
     expect(NativeWebSocket.supportsUpgradeHeaders).toBe(true);
+
+    const socket = NativeWebSocket.openWithHeaders("wss://host.example.test/ws", {
+      headers: { authorization: "Bearer token" },
+    });
+    expect(socket.earlyClaimed).toBeUndefined();
+    expect(socket.sentBootstrapFrames).toBeUndefined();
+    expect(socket.sentBootstrapFramePayloads).toBeUndefined();
+    expect(socket.bufferOverflowed).toBeUndefined();
+    expect(socket.bufferedMessages).toBeUndefined();
   });
 });

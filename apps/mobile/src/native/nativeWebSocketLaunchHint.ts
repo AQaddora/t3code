@@ -69,9 +69,18 @@ function authorizationHeader(
   return undefined;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 /**
- * Validates optional JSON-RPC bootstrap subscribe frames: non-empty valid JSON objects/arrays,
- * bounded per-frame byte size, capped at `MAX_LAUNCH_HINT_BOOTSTRAP_FRAMES`.
+ * Validates optional Effect RPC `Request` bootstrap frames: JSON objects with
+ * `_tag === "Request"` and non-empty string `id` and `tag`, bounded per-frame byte size,
+ * capped at `MAX_LAUNCH_HINT_BOOTSTRAP_FRAMES`.
  */
 export function validateBootstrapFrames(
   frames: ReadonlyArray<string> | undefined,
@@ -84,7 +93,14 @@ export function validateBootstrapFrames(
     if (utf8Encoder.encode(frame).byteLength > MAX_LAUNCH_HINT_BOOTSTRAP_FRAME_BYTES) continue;
     try {
       const parsed: unknown = JSON.parse(frame);
-      if (typeof parsed !== "object" || parsed === null) continue;
+      if (
+        !isPlainRecord(parsed) ||
+        parsed._tag !== "Request" ||
+        !isNonEmptyString(parsed.id) ||
+        !isNonEmptyString(parsed.tag)
+      ) {
+        continue;
+      }
       valid.push(frame);
     } catch {
       // Skip malformed frames rather than sending broken JSON-RPC over the early socket.

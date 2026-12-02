@@ -132,11 +132,16 @@ describe("NativeWebSocket", () => {
   it("synchronously marks readyState OPEN and drains buffered text + binary messages in FIFO order before live frames", async () => {
     const { native, emit, sockets } = setup();
     const binaryPayload = new Uint8Array([10, 20, 30, 40]);
+    const sentPayloads = [
+      JSON.stringify({ _tag: "Request", id: "boot:1", tag: "subscribeServerConfig", payload: {} }),
+      JSON.stringify({ _tag: "Request", id: "boot:2", tag: "subscribeShell", payload: {} }),
+    ];
     const claimEarlyConnection = vi.fn(() => ({
       id: 42,
       alreadyOpen: true,
       alreadyClosed: false,
-      sentBootstrapFrames: 3,
+      sentBootstrapFrames: sentPayloads.length,
+      sentBootstrapFramePayloads: sentPayloads,
       bufferedMessages: [
         { type: "text" as const, data: '{"id":1,"result":"config"}' },
         { type: "binary" as const, data: Base64.encode(binaryPayload) },
@@ -159,7 +164,8 @@ describe("NativeWebSocket", () => {
     // Synchronous state is immediately available without awaiting native-to-JS "open" events.
     expect(claimed.readyState).toBe(NativeWebSocket.Connection.OPEN);
     expect(claimed.earlyClaimed).toBe(true);
-    expect(claimed.sentBootstrapFrames).toBe(3);
+    expect(claimed.sentBootstrapFrames).toBe(2);
+    expect(claimed.sentBootstrapFramePayloads).toEqual(sentPayloads);
     expect(claimed.bufferOverflowed).toBe(false);
     expect(claimed.bufferedMessages).toHaveLength(2);
     expect(native.connectWithHeaders).not.toHaveBeenCalled();
@@ -186,6 +192,120 @@ describe("NativeWebSocket", () => {
     // Sending works immediately because readyState is already OPEN.
     claimed.send("ping");
     expect(native.sendText).toHaveBeenCalledWith(42, "ping");
+  });
+
+  it("exposes empty sentBootstrapFramePayloads when claimed before open and undefined on non-early sockets", () => {
+    const { native, socket, sockets } = setup();
+    expect(socket.earlyClaimed).toBe(false);
+    expect(socket.sentBootstrapFramePayloads).toBeUndefined();
+
+    Object.assign(native, {
+      claimEarlyConnection: vi.fn(() => ({
+        id: 43,
+        alreadyOpen: false,
+        alreadyClosed: false,
+        sentBootstrapFrames: 0,
+        sentBootstrapFramePayloads: [],
+        bufferedMessages: [],
+        bufferOverflowed: false,
+      })),
+      earlyConnectionStatus: () => ({ outcome: "claimed" as const }),
+    });
+
+    const claimed = new NativeWebSocket.Connection(sockets, "wss://early/ws", [], {
+      authorization: "Bearer token",
+    });
+    expect(claimed.readyState).toBe(NativeWebSocket.Connection.CONNECTING);
+    expect(claimed.earlyClaimed).toBe(true);
+    expect(claimed.sentBootstrapFrames).toBe(0);
+    expect(claimed.sentBootstrapFramePayloads).toEqual([]);
+  });
+
+  it("retains buffered messages across multiple microtasks until the first message listener attaches", async () => {
+    const { native, emit, sockets } = setup();
+    const binaryPayload = new Uint8Array([1, 2, 3, 4]);
+    Object.assign(native, {
+      claimEarlyConnection: vi.fn(() => ({
+        id: 49,
+        alreadyOpen: true,
+        alreadyClosed: false,
+        sentBootstrapFrames: 2,
+        sentBootstrapFramePayloads: [
+          JSON.stringify({ _tag: "Request", id: "boot:1", tag: "subscribeServerConfig" }),
+          JSON.stringify({ _tag: "Request", id: "boot:2", tag: "subscribeShell" }),
+        ],
+        bufferedMessages: [
+          { type: "text" as const, data: "buffered-1" },
+          { type: "binary" as const, data: Base64.encode(binaryPayload) },
+          { type: "text" as const, data: "buffered-3" },
+        ],
+        bufferOverflowed: false,
+      })),
+      earlyConnectionStatus: () => ({ outcome: "claimed" as const }),
+    });
+
+    const claimed = new NativeWebSocket.Connection(sockets, "wss://early/ws", [], {
+      authorization: "Bearer token",
+    });
+
+    // Yield several microtask turns before attaching any listener; a constructor-scheduled flush
+    // would have already dropped all buffered messages into zero listeners.
+    for (let i = 0; i < 5; i += 1) {
+      await Promise.resolve();
+    }
+
+    // Even a live frame arriving before the listener attaches stays ordered behind buffered frames.
+    emit("message", { id: 49, text: "live-4" });
+    await flushMicrotasks();
+
+    const received: Array<unknown> = [];
+    claimed.addEventListener("message", (event) => received.push(event.data));
+    await flushMicrotasks();
+
+    expect(received).toEqual(["buffered-1", binaryPayload, "buffered-3", "live-4"]);
+  });
+
+  it("preserves buffered close and error across microtasks until matching listeners attach", async () => {
+    const { native, emit, sockets } = setup();
+    Object.assign(native, {
+      claimEarlyConnection: vi.fn(() => ({
+        id: 50,
+        alreadyOpen: true,
+        alreadyClosed: false,
+        sentBootstrapFrames: 1,
+        sentBootstrapFramePayloads: [
+          JSON.stringify({ _tag: "Request", id: "boot:1", tag: "subscribeShell" }),
+        ],
+        bufferedMessages: [{ type: "text" as const, data: "buffered-before-drop" }],
+        bufferOverflowed: false,
+      })),
+      earlyConnectionStatus: () => ({ outcome: "claimed" as const }),
+    });
+
+    const claimed = new NativeWebSocket.Connection(sockets, "wss://early/ws", [], {
+      authorization: "Bearer token",
+    });
+
+    // Socket errors and closes before any JS listener attaches.
+    emit("error", { id: 50, message: "connection reset" });
+    emit("close", { id: 50, code: 1006, reason: "", wasClean: false });
+    await flushMicrotasks();
+
+    const events: Array<Record<string, unknown>> = [];
+    claimed.addEventListener("message", (event) => events.push({ ...event }));
+    await flushMicrotasks();
+    expect(claimed.readyState).toBe(NativeWebSocket.Connection.CLOSED);
+    expect(events).toEqual([{ type: "message", data: "buffered-before-drop" }]);
+
+    claimed.addEventListener("error", (event) => events.push({ ...event }));
+    claimed.addEventListener("close", (event) => events.push({ ...event }));
+    await flushMicrotasks();
+
+    expect(events).toEqual([
+      { type: "message", data: "buffered-before-drop" },
+      { type: "error", message: "connection reset" },
+      { type: "close", code: 1006, reason: "", wasClean: false },
+    ]);
   });
 
   it("preserves strict FIFO order without duplication when a live message arrives before the microtask flushes", async () => {
@@ -334,6 +454,23 @@ describe("NativeWebSocket", () => {
     expect(native.connectWithHeaders).toHaveBeenCalledTimes(2);
   });
 
+  it("stops claiming and dials a fresh socket once the early socket overflowed", () => {
+    const { native, sockets } = setup();
+    const claimEarlyConnection = vi.fn(() => null);
+    Object.assign(native, {
+      claimEarlyConnection,
+      earlyConnectionStatus: () => ({ outcome: "overflow" as const, bufferOverflowed: true }),
+    });
+    const headers = { authorization: "Bearer token" };
+    const first = new NativeWebSocket.Connection(sockets, "wss://host/ws", [], headers);
+    const second = new NativeWebSocket.Connection(sockets, "wss://host/ws", [], headers);
+    expect(first.earlyClaimed).toBe(false);
+    expect(first.sentBootstrapFramePayloads).toBeUndefined();
+    expect(second.earlyClaimed).toBe(false);
+    expect(claimEarlyConnection).toHaveBeenCalledTimes(1);
+    expect(native.connectWithHeaders).toHaveBeenCalledTimes(2);
+  });
+
   it("stops claiming once the early socket closed unclaimed", () => {
     const { native, sockets } = setup();
     const claimEarlyConnection = vi.fn(() => null);
@@ -399,16 +536,21 @@ describe("NativeWebSocket", () => {
   });
 
   it.effect(
-    "streams alreadyOpen early-socket buffered messages and live frames cleanly through Effect Socket",
+    "streams alreadyOpen early-socket buffered messages and live frames cleanly through Effect Socket even after microtask yields",
     () =>
       Effect.gen(function* () {
         const { native, emit, sockets } = setup();
+        const sentPayloads = [
+          JSON.stringify({ _tag: "Request", id: "boot:1", tag: "subscribeServerConfig" }),
+          JSON.stringify({ _tag: "Request", id: "boot:2", tag: "subscribeShell" }),
+        ];
         Object.assign(native, {
           claimEarlyConnection: vi.fn(() => ({
             id: 88,
             alreadyOpen: true,
             alreadyClosed: false,
-            sentBootstrapFrames: 2,
+            sentBootstrapFrames: sentPayloads.length,
+            sentBootstrapFramePayloads: sentPayloads,
             bufferedMessages: [{ type: "text" as const, data: "boot-reply" }],
             bufferOverflowed: false,
           })),
@@ -418,6 +560,11 @@ describe("NativeWebSocket", () => {
         const claimed = new NativeWebSocket.Connection(sockets, "wss://early/ws", [], {
           authorization: "Bearer token",
         });
+        expect(claimed.sentBootstrapFramePayloads).toEqual(sentPayloads);
+
+        // Yield multiple microtasks before Effect Socket attaches its listeners.
+        yield* Effect.promise(() => flushMicrotasks().then(flushMicrotasks));
+
         const effectSocket = yield* Socket.fromWebSocket(Effect.succeed(claimed));
         const reader = yield* effectSocket.reader;
 
