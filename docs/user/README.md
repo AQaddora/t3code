@@ -104,6 +104,7 @@ T3 Code is an open-source control plane for coding agents. It gives the coding a
 ### Operations, monitoring & admin
 
 - [Running T3 Code in the background](./background-service.md) — Background user service, `service.env`, Linux OOM protection, and `t3 doctor`.
+- [Run T3 Code on several Linux hosts](./fleet-hosts.md) — A service user per host, Tailscale-only listening, pairing without showing the token, and health checks.
 - [Updating T3 Code](./updating.md) — Updating desktop, servers, providers, Stable/Nightly tracks, and restart continuation.
 - [Usage and limits](./usage.md) — Token/cost tracking, custom model pricing, pooled subscription quotas, CLIProxyAPI hubs, and HTTP quota sources.
 - [Maintenance, power, and diagnostics](./diagnostics.md) — Background activity profiles, keep awake, Diagnostics UI, and `t3 trace`.
