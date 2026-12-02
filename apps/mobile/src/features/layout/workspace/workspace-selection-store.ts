@@ -1,10 +1,12 @@
 import type { NavigationState } from "@react-navigation/native";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { requireOptionalNativeModule } from "expo";
 import * as Linking from "expo-linking";
 import { AppState, Dimensions, Platform } from "react-native";
 
 import { environmentCatalog } from "../../../connection/catalog";
 import { deriveLayout } from "../../../lib/layout";
+import { rootStackState, type RootStackNavigation } from "../../../lib/root-stack-reset";
 import {
   NATIVE_METRICS_TIMEOUT_MS,
   nativeWorkspaceColumnsSupportedFor,
@@ -13,9 +15,12 @@ import {
   currentNativeLayoutMetrics,
   firstNativeLayoutMetrics,
 } from "../../../native/native-layout-metrics";
+import {
+  flushBootSnapshotSync,
+  readBootSnapshotSync,
+  updateBootSnapshot,
+} from "../../../persistence/boot-snapshot";
 import { loadPreferences, savePreferencesPatch } from "../../../persistence/imperative";
-import { rootStackState, type RootStackNavigation } from "../../../lib/root-stack-reset";
-import { workspaceRoutesOf } from "../workspace-overlay-routes";
 import type { WorkspaceSelections } from "../../../persistence/mobile-preferences";
 import { appAtomRegistry } from "../../../state/atom-registry";
 import { environmentPresentations } from "../../../state/presentation";
@@ -24,6 +29,7 @@ import {
   startOpeningEnvironmentThread,
   threadEnvironment,
 } from "../../../state/threads";
+import { workspaceRoutesOf } from "../workspace-overlay-routes";
 import {
   rememberedSettingsPage,
   workspaceSelectionsIn,
@@ -32,22 +38,97 @@ import {
 
 // Only iOS columns reopen a remembered page; Android always opens a tab on its list.
 const REMEMBERS = Platform.OS === "ios";
+const MEDIUM_LAYOUT_MIN_WIDTH = 600;
+const SPLIT_SIDEBAR_MIN_WIDTH = 280;
 
 // Read synchronously when a tab opens, so it lives in memory and is saved when the app leaves
 // the foreground rather than on every chat switch.
 let selections: WorkspaceSelections = {};
 let saved = selections;
+let hydrated = false;
 let hydration: Promise<void> | null = null;
+let appStateSubscriptionInstalled = false;
+let startedOpeningLaunchThreadKey: string | null = null;
+let launchLink: Promise<string | null> | null = null;
+let launchLinkRead: { readonly url: string | null } | null = null;
+
+function windowHasColumnsBeforeMetrics(input: {
+  readonly isPad: boolean;
+  readonly window: { readonly width: number; readonly height: number };
+  readonly screen: { readonly width: number; readonly height: number };
+}): boolean | undefined {
+  const { window, screen } = input;
+  if (window.width < Math.min(MEDIUM_LAYOUT_MIN_WIDTH, SPLIT_SIDEBAR_MIN_WIDTH + 320)) {
+    return false;
+  }
+  const fullScreen =
+    Math.min(window.width, window.height) === Math.min(screen.width, screen.height) &&
+    Math.max(window.width, window.height) === Math.max(screen.width, screen.height);
+  return input.isPad && fullScreen && deriveLayout(window).variant === "expanded"
+    ? true
+    : undefined;
+}
+
+function windowColumnsBeforeMetrics(): boolean | undefined {
+  return windowHasColumnsBeforeMetrics({
+    isPad: Platform.OS === "ios" && Boolean(Platform.isPad),
+    window: Dimensions.get("window"),
+    screen: Dimensions.get("screen"),
+  });
+}
+
+function launchColumnsKnown(): boolean {
+  return windowColumnsBeforeMetrics() !== undefined;
+}
+
+function readNativeLaunchURLSync(): { readonly url: string | null } | null {
+  try {
+    const nativeControls = requireOptionalNativeModule<{
+      readonly launchURLNow?: () => string | null | undefined;
+    }>("T3NativeControls");
+    const result = nativeControls?.launchURLNow?.();
+    if (result === null || typeof result === "string") {
+      return { url: result };
+    }
+  } catch {
+    // Fall back to Linking.getInitialURL().
+  }
+  return null;
+}
+
+function maybeStartOpeningLaunchThread(thread: WorkspaceSelections["threads"] | undefined): void {
+  if (!REMEMBERS || !thread) return;
+  if (windowColumnsBeforeMetrics() === false) return;
+  const key = `${thread.environmentId}:${thread.threadId}`;
+  if (startedOpeningLaunchThreadKey === key) return;
+  startedOpeningLaunchThreadKey = key;
+  startOpeningEnvironmentThread(thread.environmentId as EnvironmentId, thread.threadId as ThreadId);
+}
 
 function save() {
   const writing = selections;
-  if (saved === writing) return;
+  if (saved === writing) {
+    flushBootSnapshotSync();
+    return;
+  }
+  updateBootSnapshot({
+    preferences: { workspaceSelections: withoutRouteKeys(writing) },
+  });
+  flushBootSnapshotSync();
   // Marked saved only once written, so a failed write is retried on the next background.
   void savePreferencesPatch({ workspaceSelections: writing })
     .then(() => {
       saved = writing;
     })
     .catch(() => undefined);
+}
+
+function installBackgroundSaveListener(): void {
+  if (appStateSubscriptionInstalled) return;
+  appStateSubscriptionInstalled = true;
+  AppState.addEventListener("change", (status) => {
+    if (status !== "active") save();
+  });
 }
 
 // Route keys only name routes of the session that wrote them; a saved one would make a tab rebuild
@@ -71,18 +152,39 @@ function withoutRouteKeys(saved: WorkspaceSelections | undefined): WorkspaceSele
   };
 }
 
-/** Loads the saved selections once; pages visited before it resolves win over saved ones. */
+/**
+ * Loads the saved selections once; pages visited before it resolves win over saved ones.
+ * Synchronously seeds from the boot snapshot when available and begins opening the remembered
+ * active thread immediately so both sync and async initial-URL paths overlap thread load with boot.
+ */
 export function hydrateWorkspaceSelections() {
   if (!REMEMBERS) return Promise.resolve();
+  if (!hydrated) {
+    const snapshotSelections = readBootSnapshotSync()?.preferences?.workspaceSelections;
+    if (snapshotSelections !== undefined) {
+      selections = { ...withoutRouteKeys(snapshotSelections), ...selections };
+      saved = selections;
+      hydrated = true;
+      installBackgroundSaveListener();
+      maybeStartOpeningLaunchThread(selections.threads);
+    }
+  }
   hydration ??= loadPreferences()
     .then((preferences) => {
       selections = { ...withoutRouteKeys(preferences.workspaceSelections), ...selections };
       saved = selections;
-      AppState.addEventListener("change", (status) => {
-        if (status !== "active") save();
-      });
+      hydrated = true;
+      installBackgroundSaveListener();
+      maybeStartOpeningLaunchThread(selections.threads);
+      if (preferences.workspaceSelections !== undefined) {
+        updateBootSnapshot({
+          preferences: { workspaceSelections: withoutRouteKeys(selections) },
+        });
+      }
     })
-    .catch(() => undefined);
+    .catch(() => {
+      hydrated = true;
+    });
   return hydration;
 }
 
@@ -96,7 +198,12 @@ export function currentWorkspaceSelections() {
  */
 export function recordWorkspaceSelections(state: NavigationState | undefined) {
   if (!REMEMBERS || !state) return;
-  selections = workspaceSelectionsIn(state.routes.slice(0, state.index + 1), selections);
+  const next = workspaceSelectionsIn(state.routes.slice(0, state.index + 1), selections);
+  if (next === selections) return;
+  selections = next;
+  updateBootSnapshot({
+    preferences: { workspaceSelections: withoutRouteKeys(next) },
+  });
 }
 
 function environmentRemoved(environmentId: string) {
@@ -144,26 +251,72 @@ export function settingsLinkPage() {
 }
 
 /**
- * Where a cold start without a link opens. A window that starts with columns reopens the last
- * chat beside the list instead of an empty detail column; a compact window opens on the list.
- * It waits for the first layout metrics as long as the workspace itself does.
+ * The link that launched the app, if any. Reads synchronously from T3NativeControls when
+ * available, falling back to `Linking.getInitialURL().catch(() => null)`, and starts hydrating
+ * saved workspace selections in parallel.
  */
-export async function launchWorkspaceURL(): Promise<string | null> {
-  if (!REMEMBERS) return null;
-  const metrics = firstNativeLayoutMetrics(NATIVE_METRICS_TIMEOUT_MS);
-  await hydrateWorkspaceSelections();
-  const thread = selections.threads;
-  // Read the chat's cached copy while the layout metrics are still on their way.
-  if (thread) {
-    startOpeningEnvironmentThread(
-      thread.environmentId as EnvironmentId,
-      thread.threadId as ThreadId,
-    );
+export function readLaunchLink(): Promise<string | null> {
+  if (launchLink === null) {
+    const nativeSync = readNativeLaunchURLSync();
+    if (nativeSync !== null) {
+      launchLinkRead = nativeSync;
+      launchLink = Promise.resolve(nativeSync.url);
+    } else {
+      launchLink = Linking.getInitialURL().catch(() => null);
+      void launchLink.then((url) => {
+        launchLinkRead = { url };
+      });
+    }
+    void hydrateWorkspaceSelections();
   }
-  await metrics;
+  return launchLink;
+}
+
+function reopenedThreadURL(): string | null {
+  const thread = selections.threads;
   if (!thread || !workspaceHasColumns() || !workspaceSelectionCheck.thread(thread)) return null;
   // createURL runs encodeURI over its path, which would encode each segment a second time.
   return `${Linking.createURL("/")}threads/${encodeURIComponent(thread.environmentId)}/${encodeURIComponent(thread.threadId)}`;
+}
+
+/**
+ * Where a cold start without a link opens. A window that starts with columns reopens the last
+ * chat beside the list instead of an empty detail column; a compact window opens on the list.
+ * It waits for the first layout metrics as long as the workspace itself does, except where the
+ * window's size alone answers, such as a phone's narrow window or a full-screen iPad.
+ */
+export async function launchWorkspaceURL(): Promise<string | null> {
+  if (!REMEMBERS) return null;
+  const metrics = launchColumnsKnown() ? null : firstNativeLayoutMetrics(NATIVE_METRICS_TIMEOUT_MS);
+  await hydrateWorkspaceSelections();
+  maybeStartOpeningLaunchThread(selections.threads);
+  await metrics;
+  return reopenedThreadURL();
+}
+
+/**
+ * The cold start's initial URL when every answer it needs is already in memory, so the navigation
+ * container renders its screens in its first pass; undefined while one is still on its way. A
+ * launch link stays asynchronous: parsing it can alert or connect, which must not run in a render.
+ */
+export function launchURLNow(): string | null | undefined {
+  if (launchLinkRead === null) {
+    const nativeSync = readNativeLaunchURLSync();
+    if (nativeSync !== null) {
+      launchLinkRead = nativeSync;
+      launchLink ??= Promise.resolve(nativeSync.url);
+    }
+  }
+  if (REMEMBERS && !hydrated) {
+    void hydrateWorkspaceSelections();
+  }
+  if (launchLinkRead?.url !== null) return undefined;
+  if (!REMEMBERS || (hydrated && !selections.threads)) return null;
+  if (!hydrated || (!launchColumnsKnown() && currentNativeLayoutMetrics() === null)) {
+    return undefined;
+  }
+  maybeStartOpeningLaunchThread(selections.threads);
+  return reopenedThreadURL();
 }
 
 /** Whether the workspace shows its first detail page, directly above its list. */
@@ -173,4 +326,16 @@ export function firstWorkspaceDetailOpen(navigation: RootStackNavigation) {
   const { workspace, overlays } = workspaceRoutesOf(state.routes.slice(0, state.index + 1));
   const list = (name: string | undefined) => name === "Home" || name === "Settings";
   return overlays.length === 0 && !list(workspace.at(-1)?.name) && list(workspace.at(-2)?.name);
+}
+
+/** Resets module-level launch state for isolated unit tests. */
+export function resetWorkspaceSelectionStoreForTests(): void {
+  selections = {};
+  saved = selections;
+  hydrated = false;
+  hydration = null;
+  appStateSubscriptionInstalled = false;
+  startedOpeningLaunchThreadKey = null;
+  launchLink = null;
+  launchLinkRead = null;
 }

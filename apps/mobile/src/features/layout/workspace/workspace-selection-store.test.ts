@@ -1,5 +1,5 @@
 import * as NodeModule from "node:module";
-import { expect, it, vi } from "vite-plus/test";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const requireFromNative = NodeModule.createRequire(
   NodeModule.createRequire(import.meta.url).resolve("@react-navigation/native/package.json"),
@@ -11,10 +11,42 @@ const { getStateFromPath } = requireFromNative("@react-navigation/core") as {
 const ENVIRONMENT_ID = "environment-1";
 const MCP_THREAD_ID = "mcp:7b5c0f3e-2a41-4c8e-9d6b-1f2e3a4b5c6d";
 
+const mocks = vi.hoisted(() => ({
+  isPad: true,
+  window: { width: 1180, height: 820 },
+  screen: { width: 1180, height: 820 },
+  nativeLaunchURLNow: undefined as (() => string | null | undefined) | undefined,
+  getInitialURL: vi.fn<() => Promise<string | null>>(async () => null),
+  bootSnapshot: null as {
+    readonly preferences?: {
+      readonly workspaceSelections?: {
+        readonly threads?: { readonly environmentId: string; readonly threadId: string };
+      };
+    };
+  } | null,
+  loadPreferences: vi.fn(async () => ({
+    workspaceSelections: { threads: { environmentId: ENVIRONMENT_ID, threadId: MCP_THREAD_ID } },
+  })),
+  startOpeningEnvironmentThread: vi.fn(),
+  updateBootSnapshot: vi.fn(),
+  flushBootSnapshotSync: vi.fn(),
+}));
+
+vi.mock("expo", () => ({
+  requireOptionalNativeModule: () =>
+    mocks.nativeLaunchURLNow ? { launchURLNow: mocks.nativeLaunchURLNow } : null,
+}));
 vi.mock("react-native", () => ({
   AppState: { addEventListener: vi.fn() },
-  Dimensions: { get: () => ({ width: 1180, height: 820 }) },
-  Platform: { OS: "ios" },
+  Dimensions: {
+    get: (which: "window" | "screen") => (which === "screen" ? mocks.screen : mocks.window),
+  },
+  Platform: {
+    OS: "ios",
+    get isPad() {
+      return mocks.isPad;
+    },
+  },
 }));
 // The real createURL, configured as a development build with the dev scheme.
 const expoLinking = await vi.hoisted(async () => {
@@ -33,22 +65,34 @@ vi.mock("expo-constants", () => ({
   ExecutionEnvironment: { Bare: "bare", Standalone: "standalone", StoreClient: "storeClient" },
 }));
 vi.mock("expo/internal/bundle-origin", () => ({ getBundleOrigin: () => null }));
-vi.mock("expo-linking", () => import(expoLinking.createURL));
+vi.mock("expo-linking", async () => ({
+  ...(await import(expoLinking.createURL)),
+  getInitialURL: () => mocks.getInitialURL(),
+}));
+vi.mock("../../../persistence/boot-snapshot", () => ({
+  readBootSnapshotSync: () => mocks.bootSnapshot,
+  updateBootSnapshot: mocks.updateBootSnapshot,
+  flushBootSnapshotSync: mocks.flushBootSnapshotSync,
+}));
 vi.mock("../../../persistence/imperative", () => ({
-  loadPreferences: async () => ({
-    workspaceSelections: { threads: { environmentId: ENVIRONMENT_ID, threadId: MCP_THREAD_ID } },
-  }),
+  loadPreferences: () => mocks.loadPreferences(),
   savePreferencesPatch: async () => undefined,
 }));
+// A full-screen iPad: the first layout metrics never come, and the launch must not wait for them.
 vi.mock("../../../native/native-layout-metrics", () => ({
   currentNativeLayoutMetrics: () => null,
-  firstNativeLayoutMetrics: async () => null,
+  firstNativeLayoutMetrics: () => new Promise(() => {}),
 }));
 vi.mock("../../../native/NativeWorkspaceColumns", () => ({
   NATIVE_METRICS_TIMEOUT_MS: 0,
   nativeWorkspaceColumnsSupportedFor: () => true,
 }));
-vi.mock("../../../lib/layout", () => ({ deriveLayout: () => ({ usesSplitView: true }) }));
+vi.mock("../../../lib/layout", () => ({
+  deriveLayout: ({ width }: { readonly width: number }) => ({
+    variant: width >= 720 ? "expanded" : "compact",
+    usesSplitView: width >= 600,
+  }),
+}));
 // The environment catalog and the chat's snapshot have not loaded yet, as on a cold start.
 vi.mock("../../../connection/catalog", () => ({
   environmentCatalog: { catalogValueAtom: { isReady: false } },
@@ -59,22 +103,103 @@ vi.mock("../../../state/atom-registry", () => ({
 }));
 vi.mock("../../../state/threads", () => ({
   environmentThreadShells: {},
-  startOpeningEnvironmentThread: vi.fn(),
+  startOpeningEnvironmentThread: mocks.startOpeningEnvironmentThread,
   threadEnvironment: { snapshotAtom: () => undefined },
 }));
 
-import { launchWorkspaceURL } from "./workspace-selection-store";
+import {
+  hydrateWorkspaceSelections,
+  launchURLNow,
+  launchWorkspaceURL,
+  readLaunchLink,
+  resetWorkspaceSelectionStoreForTests,
+} from "./workspace-selection-store";
 
-it("reopens a remembered chat whose id has reserved characters at that same chat", async () => {
-  const url = await launchWorkspaceURL();
-  expect(url).not.toBeNull();
+beforeEach(() => {
+  resetWorkspaceSelectionStoreForTests();
+  mocks.isPad = true;
+  mocks.window = { width: 1180, height: 820 };
+  mocks.screen = { width: 1180, height: 820 };
+  mocks.nativeLaunchURLNow = undefined;
+  mocks.bootSnapshot = null;
+  mocks.getInitialURL.mockReset().mockResolvedValue(null);
+  mocks.loadPreferences.mockReset().mockResolvedValue({
+    workspaceSelections: { threads: { environmentId: ENVIRONMENT_ID, threadId: MCP_THREAD_ID } },
+  });
+  mocks.startOpeningEnvironmentThread.mockReset();
+  mocks.updateBootSnapshot.mockReset();
+  mocks.flushBootSnapshotSync.mockReset();
+});
 
-  const state = getStateFromPath(url!.replace(/^t3code-dev:\/\//, ""), {
-    screens: { Thread: "threads/:environmentId/:threadId" },
+describe("workspace-selection-store", () => {
+  it("reopens a remembered chat whose id has reserved characters at that same chat", async () => {
+    const url = await launchWorkspaceURL();
+    expect(url).not.toBeNull();
+
+    const state = getStateFromPath(url!.replace(/^t3code-dev:\/\//, ""), {
+      screens: { Thread: "threads/:environmentId/:threadId" },
+    });
+
+    expect(state?.routes.at(-1)).toMatchObject({
+      name: "Thread",
+      params: { environmentId: ENVIRONMENT_ID, threadId: MCP_THREAD_ID },
+    });
+    expect(mocks.startOpeningEnvironmentThread).toHaveBeenCalledTimes(1);
+    expect(mocks.startOpeningEnvironmentThread).toHaveBeenCalledWith(ENVIRONMENT_ID, MCP_THREAD_ID);
   });
 
-  expect(state?.routes.at(-1)).toMatchObject({
-    name: "Thread",
-    params: { environmentId: ENVIRONMENT_ID, threadId: MCP_THREAD_ID },
+  it("starts opening the active iPad thread synchronously from boot snapshot without calling launchWorkspaceURL", () => {
+    mocks.nativeLaunchURLNow = () => null;
+    mocks.bootSnapshot = {
+      preferences: {
+        workspaceSelections: {
+          threads: { environmentId: ENVIRONMENT_ID, threadId: MCP_THREAD_ID },
+        },
+      },
+    };
+
+    void hydrateWorkspaceSelections();
+    // Thread open must start immediately on the synchronous boot path, not wait for async URL resolution.
+    expect(mocks.startOpeningEnvironmentThread).toHaveBeenCalledTimes(1);
+    expect(mocks.startOpeningEnvironmentThread).toHaveBeenCalledWith(ENVIRONMENT_ID, MCP_THREAD_ID);
+
+    const url = launchURLNow();
+    expect(url).toBe(
+      `t3code-dev:///threads/${encodeURIComponent(ENVIRONMENT_ID)}/${encodeURIComponent(MCP_THREAD_ID)}`,
+    );
+    // Deduplicated: calling launchURLNow does not trigger a second open for the same thread.
+    expect(mocks.startOpeningEnvironmentThread).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers the launch URL synchronously once the link and selections are read asynchronously", async () => {
+    await readLaunchLink();
+    expect(launchURLNow()).toBe(await launchWorkspaceURL());
+    expect(mocks.startOpeningEnvironmentThread).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to null when Linking.getInitialURL rejects", async () => {
+    mocks.getInitialURL.mockRejectedValueOnce(new Error("linking failed"));
+    expect(await readLaunchLink()).toBeNull();
+    expect(launchURLNow()).toBe(
+      `t3code-dev:///threads/${encodeURIComponent(ENVIRONMENT_ID)}/${encodeURIComponent(MCP_THREAD_ID)}`,
+    );
+  });
+
+  it("does not eagerly open the remembered thread on compact phone windows", () => {
+    mocks.isPad = false;
+    mocks.window = { width: 393, height: 852 };
+    mocks.screen = { width: 393, height: 852 };
+    mocks.nativeLaunchURLNow = () => null;
+    mocks.bootSnapshot = {
+      preferences: {
+        workspaceSelections: {
+          threads: { environmentId: ENVIRONMENT_ID, threadId: MCP_THREAD_ID },
+        },
+      },
+    };
+
+    void hydrateWorkspaceSelections();
+    expect(mocks.startOpeningEnvironmentThread).not.toHaveBeenCalled();
+    expect(launchURLNow()).toBeNull();
   });
 });

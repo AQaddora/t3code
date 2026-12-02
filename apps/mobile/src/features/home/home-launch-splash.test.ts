@@ -1,6 +1,10 @@
 import { expect, it, vi } from "vite-plus/test";
 
-import { createLaunchSplashHomeRows, splashCanHide } from "./home-launch-splash";
+import {
+  createLaunchSplashHomeRows,
+  createPostSplashGate,
+  splashCanHide,
+} from "./home-launch-splash";
 
 const launched = {
   preferencesReady: true,
@@ -14,6 +18,16 @@ it.each([
     name: "hides when the cached shells are read and no rows wait for layout",
     input: launched,
     hides: true,
+  },
+  {
+    name: "hides immediately when bootSnapshotReady is true even before full shell caches finish",
+    input: { ...launched, shellCachesRead: false, bootSnapshotReady: true },
+    hides: true,
+  },
+  {
+    name: "waits while Home still lays out rows even when bootSnapshotReady is true",
+    input: { ...launched, shellCachesRead: false, bootSnapshotReady: true, homeRowsPending: true },
+    hides: false,
   },
   {
     name: "waits while Home still lays out the cached rows",
@@ -67,4 +81,41 @@ it("the launch splash is held only while a Home list has rows to lay out", () =>
   releaseOther();
   rows.hold();
   expect(rows.pending(), "a list that mounts after the launch holds nothing").toBe(false);
+});
+
+it("post-splash gate flips immediately on markReady and fires fallback timer if splash never hides", () => {
+  vi.useFakeTimers();
+  try {
+    const onGateReady = vi.fn();
+    const gate = createPostSplashGate({ fallbackDelayMs: 500, onReady: onGateReady });
+    const listener = vi.fn();
+    const cancel = gate.onReady(listener);
+    expect(gate.isReady()).toBe(false);
+    expect(listener).not.toHaveBeenCalled();
+
+    gate.markReady();
+    expect(gate.isReady()).toBe(true);
+    expect(onGateReady).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // Late listeners run immediately once ready.
+    const late = vi.fn();
+    gate.onReady(late);
+    expect(late).toHaveBeenCalledTimes(1);
+    cancel();
+    gate.dispose();
+
+    // Without markReady(), the safety fallback flips the gate true.
+    const fallbackGate = createPostSplashGate({ fallbackDelayMs: 500 });
+    const fallbackListener = vi.fn();
+    fallbackGate.onReady(fallbackListener);
+    vi.advanceTimersByTime(499);
+    expect(fallbackGate.isReady()).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(fallbackGate.isReady()).toBe(true);
+    expect(fallbackListener).toHaveBeenCalledTimes(1);
+    fallbackGate.dispose();
+  } finally {
+    vi.useRealTimers();
+  }
 });

@@ -1,4 +1,11 @@
+import { Atom } from "effect/reactivity";
 import { useSyncExternalStore } from "react";
+
+import { appAtomRegistry } from "../../state/atom-registry";
+
+// Safety net so deferred services still start even in environments where the native splash
+// coordinator is not mounted or fails to hide.
+const POST_SPLASH_FALLBACK_MS = 2_000;
 
 /**
  * Whether the launch splash still waits for Home's list. A list holds the splash while it
@@ -50,6 +57,84 @@ export function createLaunchSplashHomeRows() {
   };
 }
 
+/**
+ * One-way post-splash readiness gate. Flips true as soon as the splash hides, with a short
+ * safety fallback timer armed on first subscriber so deferred work always runs eventually.
+ */
+export function createPostSplashGate(options?: {
+  readonly fallbackDelayMs?: number;
+  readonly onReady?: () => void;
+}) {
+  const fallbackDelayMs = options?.fallbackDelayMs ?? POST_SPLASH_FALLBACK_MS;
+  let ready = false;
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  const listeners = new Set<() => void>();
+
+  const markReady = () => {
+    if (ready) return;
+    ready = true;
+    if (fallbackTimer !== null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    options?.onReady?.();
+    const pendingListeners = [...listeners];
+    for (const listener of pendingListeners) listener();
+  };
+
+  const armFallback = () => {
+    if (ready || fallbackTimer !== null) return;
+    fallbackTimer = setTimeout(markReady, fallbackDelayMs);
+  };
+
+  const clearFallbackIfIdle = () => {
+    if (listeners.size === 0 && fallbackTimer !== null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+  };
+
+  const subscribe = (listener: () => void) => {
+    if (!ready) armFallback();
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      clearFallbackIfIdle();
+    };
+  };
+
+  const onReady = (listener: () => void) => {
+    if (ready) {
+      listener();
+      return () => {};
+    }
+    armFallback();
+    const runOnce = () => {
+      listeners.delete(runOnce);
+      listener();
+    };
+    listeners.add(runOnce);
+    return () => {
+      listeners.delete(runOnce);
+      clearFallbackIfIdle();
+    };
+  };
+
+  return {
+    isReady: () => ready,
+    markReady,
+    subscribe,
+    onReady,
+    dispose: () => {
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      listeners.clear();
+    },
+  };
+}
+
 const homeRows = createLaunchSplashHomeRows();
 
 export const holdLaunchSplashForHomeRows = homeRows.hold;
@@ -60,16 +145,60 @@ export function useLaunchSplashHomeRowsPending(): boolean {
   return useSyncExternalStore(homeRows.subscribe, homeRows.pending);
 }
 
+let nonHomeRoutePainted = false;
+const nonHomeRouteListeners = new Set<() => void>();
+
+/** Marks that launch navigated directly to a non-Home route (e.g., iPad reopening a Thread). */
+export function markLaunchNonHomeRoutePainted(): void {
+  if (nonHomeRoutePainted) return;
+  nonHomeRoutePainted = true;
+  for (const listener of nonHomeRouteListeners) listener();
+}
+
+export function useLaunchNonHomeRoutePainted(): boolean {
+  return useSyncExternalStore(
+    (listener) => {
+      nonHomeRouteListeners.add(listener);
+      return () => {
+        nonHomeRouteListeners.delete(listener);
+      };
+    },
+    () => nonHomeRoutePainted,
+  );
+}
+
+/** Flips true once the native launch splash has hidden (or after the short safety fallback). */
+export const postSplashReadyAtom = Atom.make(false).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("mobile:post-splash-ready"),
+);
+
+const postSplashGate = createPostSplashGate({
+  onReady: () => appAtomRegistry.set(postSplashReadyAtom, true),
+});
+
+export const isPostSplashReady = postSplashGate.isReady;
+export const markPostSplashReady = postSplashGate.markReady;
+export const onPostSplashReady = postSplashGate.onReady;
+
+export function usePostSplashReady(): boolean {
+  return useSyncExternalStore(postSplashGate.subscribe, postSplashGate.isReady);
+}
+
 /**
- * Whether the native splash can hide: after the cached shells are read and Home's list has
- * laid out their rows. One limit ends both waits.
+ * Whether the native splash can hide: after preferences are ready and either the boot snapshot /
+ * non-Home route or cached shells are ready and Home's list has laid out its rows.
  */
 export function splashCanHide(input: {
   readonly preferencesReady: boolean;
   readonly shellCachesRead: boolean;
   readonly homeRowsPending: boolean;
   readonly waitEnded: boolean;
+  readonly bootSnapshotReady?: boolean;
 }): boolean {
   if (!input.preferencesReady) return false;
-  return input.waitEnded || (input.shellCachesRead && !input.homeRowsPending);
+  return (
+    input.waitEnded ||
+    ((input.shellCachesRead || input.bootSnapshotReady === true) && !input.homeRowsPending)
+  );
 }

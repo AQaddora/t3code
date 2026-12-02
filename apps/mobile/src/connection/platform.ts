@@ -2,13 +2,10 @@ import { ClientCapabilities, PlatformConnectionSource } from "@t3tools/client-ru
 import {
   ConnectionBlockedError,
   ConnectionTransientError,
-  Connectivity,
   Wakeups,
 } from "@t3tools/client-runtime/connection";
 import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import * as Clock from "effect/Clock";
-import { msg } from "gt-react-native";
-import { m } from "../i18n/messages";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -17,67 +14,45 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import Constants from "expo-constants";
 import * as Network from "expo-network";
+import { msg } from "gt-react-native";
 import { AppState } from "react-native";
 
+import { m } from "../i18n/messages";
 import { authClientMetadata } from "../lib/authClientMetadata";
 import * as Runtime from "../lib/runtime";
+import { flushBootSnapshotSync } from "../persistence/boot-snapshot";
 import * as MobileStorage from "../persistence/mobile-storage";
 import { appAtomRegistry } from "../state/atom-registry";
-import { mobileApplicationActiveWakeup } from "./app-state-wakeups";
+import { createMobileAppStateWakeupTracker } from "./app-state-wakeups";
 import * as EnvironmentOwnedDataCleanup from "./environment-owned-data-cleanup";
+import * as NetworkStatus from "./network-status";
 import * as ConnectionStorage from "./storage";
 
-function networkStatus(state: Network.NetworkState): "unknown" | "offline" | "online" {
-  if (state.isConnected === false) {
-    return "offline";
-  }
-  if (state.isConnected === true) {
-    return "online";
-  }
-  return "unknown";
+// Keep gt-react-native / i18n/messages referenced only inside error-formatting branches so
+// inlineRequires never evaluates them on the happy path at cold start.
+function formatSignInRequired(): string {
+  return m(msg("Sign in to {product} to connect this environment.", { product: "T3 Connect" }));
 }
 
-const layerConnectivity = Connectivity.layer({
-  status: Effect.tryPromise({
-    try: () => Network.getNetworkStateAsync(),
-    catch: () => undefined,
-  }).pipe(
-    Effect.match({
-      onFailure: () => "unknown" as const,
-      onSuccess: networkStatus,
+function formatRelaySessionUnavailable(): string {
+  return m(msg("The {product} session is unavailable.", { product: "T3 Connect" }));
+}
+
+function formatDeviceIdentityLoadFailed(cause: unknown): string {
+  return m(
+    msg("Could not load the mobile device identity: {cause}", {
+      cause: String(cause),
     }),
-  ),
-  changes: Stream.callback((queue) =>
-    Effect.acquireRelease(
-      Effect.sync(() => {
-        let active = true;
-        const networkSubscription = Network.addNetworkStateListener((state) => {
-          Queue.offerUnsafe(queue, networkStatus(state));
-        });
-        const appStateSubscription = AppState.addEventListener("change", (state) => {
-          if (state !== "active") {
-            return;
-          }
-          void Network.getNetworkStateAsync()
-            .then((current) => {
-              if (active) {
-                Queue.offerUnsafe(queue, networkStatus(current));
-              }
-            })
-            .catch(() => undefined);
-        });
-        return {
-          close: () => {
-            active = false;
-            networkSubscription.remove();
-            appStateSubscription.remove();
-          },
-        };
-      }),
-      ({ close }) => Effect.sync(close),
-    ).pipe(Effect.asVoid),
-  ),
-});
+  );
+}
+
+function formatSshUnsupported(): string {
+  return m(
+    msg("{feature} environments are only available in the desktop app.", {
+      feature: "SSH",
+    }),
+  );
+}
 
 /** Wake connections on network path changes; online/offline misses Wi-Fi-to-cellular moves. */
 const networkPathChanges = Stream.callback<"network-changed">((queue) =>
@@ -119,17 +94,23 @@ const layerWakeups = Wakeups.layer({
         Effect.acquireRelease(
           Effect.gen(function* () {
             const nowMs = yield* Clock.currentTimeMillis;
-            let backgroundedAtMs = AppState.currentState === "background" ? nowMs : null;
+            let seeded = false;
+            const tracker = createMobileAppStateWakeupTracker({
+              initialState: AppState.currentState,
+              now: () => {
+                if (!seeded) {
+                  seeded = true;
+                  return nowMs;
+                }
+                return Date.now();
+              },
+              onBackground: flushBootSnapshotSync,
+              onWakeup: (wakeup) => {
+                Queue.offerUnsafe(queue, wakeup);
+              },
+            });
             return AppState.addEventListener("change", (state) => {
-              if (state === "background") {
-                backgroundedAtMs = Date.now();
-                return;
-              }
-              if (state === "active") {
-                const wakeup = mobileApplicationActiveWakeup(backgroundedAtMs, Date.now());
-                if (wakeup !== null) Queue.offerUnsafe(queue, wakeup);
-                backgroundedAtMs = null;
-              }
+              tracker.handleAppStateChange(state);
             });
           }),
           (subscription) => Effect.sync(() => subscription.remove()),
@@ -158,9 +139,7 @@ const layerCapabilities = Layer.effectContext(
           if (session === null) {
             return yield* new ConnectionBlockedError({
               reason: "authentication",
-              detail: m(
-                msg("Sign in to {product} to connect this environment.", { product: "T3 Connect" }),
-              ),
+              detail: formatSignInRequired(),
             });
           }
           const token = yield* session.readClerkToken().pipe(
@@ -175,7 +154,7 @@ const layerCapabilities = Layer.effectContext(
           if (token === null) {
             return yield* new ConnectionBlockedError({
               reason: "authentication",
-              detail: m(msg("The {product} session is unavailable.", { product: "T3 Connect" })),
+              detail: formatRelaySessionUnavailable(),
             });
           }
           return token;
@@ -199,11 +178,7 @@ const layerCapabilities = Layer.effectContext(
               (cause) =>
                 new ConnectionTransientError({
                   reason: "remote-unavailable",
-                  detail: m(
-                    msg("Could not load the mobile device identity: {cause}", {
-                      cause: String(cause),
-                    }),
-                  ),
+                  detail: formatDeviceIdentityLoadFailed(cause),
                 }),
             ),
             Effect.asSome,
@@ -223,11 +198,7 @@ const layerCapabilities = Layer.effectContext(
             Effect.fail(
               new ConnectionBlockedError({
                 reason: "unsupported",
-                detail: m(
-                  msg("{feature} environments are only available in the desktop app.", {
-                    feature: "SSH",
-                  }),
-                ),
+                detail: formatSshUnsupported(),
               }),
             ),
           ),
@@ -235,11 +206,7 @@ const layerCapabilities = Layer.effectContext(
             Effect.fail(
               new ConnectionBlockedError({
                 reason: "unsupported",
-                detail: m(
-                  msg("{feature} environments are only available in the desktop app.", {
-                    feature: "SSH",
-                  }),
-                ),
+                detail: formatSshUnsupported(),
               }),
             ),
           ),
@@ -265,7 +232,7 @@ const layerProvidedCapabilities = layerCapabilities.pipe(Layer.provide(Runtime.l
 type ConnectionPlatformLayerSource =
   | typeof layerProvidedConnectionStorage
   | typeof Runtime.layer
-  | typeof layerConnectivity
+  | typeof NetworkStatus.layer
   | typeof layerWakeups
   | typeof layerProvidedCapabilities
   | typeof layerPlatformConnectionSource
@@ -278,7 +245,7 @@ export const layer: Layer.Layer<
 > = Layer.mergeAll(
   layerProvidedConnectionStorage,
   Runtime.layer,
-  layerConnectivity,
+  NetworkStatus.layer,
   layerWakeups,
   layerProvidedCapabilities,
   layerPlatformConnectionSource,

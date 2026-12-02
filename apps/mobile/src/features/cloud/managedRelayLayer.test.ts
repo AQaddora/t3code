@@ -12,13 +12,18 @@ import { FetchHttpClient } from "effect/http";
 import * as Dpop from "./dpop";
 import * as ManagedRelayLayer from "./managedRelayLayer";
 
+const digestSpy = vi.hoisted(() =>
+  vi.fn((algorithm: string, data: Uint8Array) =>
+    Promise.resolve(new Uint8Array(NodeCrypto.createHash(algorithm).update(data).digest()).buffer),
+  ),
+);
+
 vi.mock("expo-crypto", () => ({
   CryptoDigestAlgorithm: { SHA256: "SHA-256" },
   getRandomBytes: (byteCount: number) => new Uint8Array(NodeCrypto.randomBytes(byteCount)),
   getRandomBytesAsync: (byteCount: number) =>
     Promise.resolve(new Uint8Array(NodeCrypto.randomBytes(byteCount))),
-  digest: (algorithm: string, data: Uint8Array) =>
-    Promise.resolve(new Uint8Array(NodeCrypto.createHash(algorithm).update(data).digest()).buffer),
+  digest: digestSpy,
 }));
 
 const secureStore = new Map<string, string>();
@@ -30,12 +35,12 @@ vi.mock("expo", async () => {
 });
 
 vi.mock("expo-secure-store", () => ({
-  getItemAsync: (key: string) => {
+  getItem: (key: string) => {
     if (failNextRead) {
       failNextRead = false;
-      return Promise.reject(new Error("keychain locked"));
+      throw new Error("keychain locked");
     }
-    return Promise.resolve(secureStore.get(key) ?? null);
+    return secureStore.get(key) ?? null;
   },
   setItemAsync: (key: string, value: string) => {
     secureStore.set(key, value);
@@ -50,6 +55,8 @@ vi.mock("expo-secure-store", () => ({
 describe("managed relay DPoP signer", () => {
   it.effect("loads the proof key again after a failed read", () =>
     Effect.gen(function* () {
+      secureStore.clear();
+      digestSpy.mockClear();
       const signer = yield* ManagedRelay.ManagedRelayDpopSigner;
       failNextRead = true;
       const failed = yield* Effect.flip(signer.thumbprint);
@@ -57,6 +64,7 @@ describe("managed relay DPoP signer", () => {
 
       const thumbprint = yield* signer.thumbprint;
       assert.equal(yield* signer.thumbprint, thumbprint);
+      assert.equal(digestSpy.mock.calls.length, 1);
     }).pipe(
       Effect.provide(
         ManagedRelayLayer.layer("https://relay.example.test").pipe(
@@ -64,5 +72,35 @@ describe("managed relay DPoP signer", () => {
         ),
       ),
     ),
+  );
+
+  it.effect("skips ExpoCrypto.digest on subsequent launches once the thumbprint is cached", () =>
+    Effect.gen(function* () {
+      secureStore.clear();
+      digestSpy.mockClear();
+
+      const firstLaunch = yield* ManagedRelay.ManagedRelayDpopSigner.pipe(
+        Effect.flatMap((signer) => signer.thumbprint),
+        Effect.provide(
+          ManagedRelayLayer.layer("https://relay.example.test").pipe(
+            Layer.provide(Layer.mergeAll(FetchHttpClient.layer, Dpop.layer)),
+          ),
+        ),
+      );
+      assert.equal(digestSpy.mock.calls.length, 1);
+
+      // Fresh layer instance (simulates a cold start) reuses cached thumbprint with zero digest calls.
+      digestSpy.mockClear();
+      const secondLaunch = yield* ManagedRelay.ManagedRelayDpopSigner.pipe(
+        Effect.flatMap((signer) => signer.thumbprint),
+        Effect.provide(
+          ManagedRelayLayer.layer("https://relay.example.test").pipe(
+            Layer.provide(Layer.mergeAll(FetchHttpClient.layer, Dpop.layer)),
+          ),
+        ),
+      );
+      assert.equal(secondLaunch, firstLaunch);
+      assert.equal(digestSpy.mock.calls.length, 0);
+    }),
   );
 });

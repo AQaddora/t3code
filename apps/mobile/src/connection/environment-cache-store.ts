@@ -20,7 +20,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import * as MobileDatabase from "../persistence/mobile-database";
+import { readBootSnapshotSync, updateBootSnapshot } from "../persistence/boot-snapshot";
+import * as MobileDatabase from "../persistence/mobile-database-service";
 import { waitUntilScrollIdle } from "../lib/list-scroll-activity";
 import {
   attachProjectFaviconDatabase,
@@ -192,6 +193,16 @@ export const make = Effect.fn("MobileEnvironmentCacheStore.make")(function* () {
             payload,
           )
           .pipe(Effect.mapError(mapDatabaseError("save-shell")));
+        const existingCursor = readBootSnapshotSync()?.syncCursors?.[environmentId];
+        updateBootSnapshot({
+          syncCursors: {
+            [environmentId]: {
+              ...existingCursor,
+              shellSequence: snapshot.snapshotSequence,
+              origin: origin ?? existingCursor?.origin ?? null,
+            },
+          },
+        });
       },
     ),
     loadThread: Effect.fn("MobileEnvironmentCache.loadThread")((environmentId, threadId) =>
@@ -233,6 +244,18 @@ export const make = Effect.fn("MobileEnvironmentCacheStore.make")(function* () {
             encoded,
           ),
       }).pipe(Effect.mapError(mapDatabaseError("save-thread")));
+      const existingCursor = readBootSnapshotSync()?.syncCursors?.[environmentId];
+      if (existingCursor !== undefined) {
+        updateBootSnapshot({
+          syncCursors: {
+            [environmentId]: {
+              ...existingCursor,
+              activeThreadId: threadId,
+              threadSequence: snapshot.snapshotSequence,
+            },
+          },
+        });
+      }
     }),
     removeThread: Effect.fn("MobileEnvironmentCache.removeThread")((environmentId, threadId) => {
       threadWriteOrder.removeThread(environmentId, threadId);
