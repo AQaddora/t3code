@@ -1923,7 +1923,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         current = onRestart ? onRestart.pipe(Effect.andThen(effect)) : effect;
       }
     },
-    (self) => Effect.forkScoped(self),
+    (self) => Effect.forkScoped(self, { startImmediately: true }),
   );
 
   const applyNetwork = (network: NetworkStatus) =>
@@ -2002,7 +2002,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       }),
     ),
     Effect.forever,
-    Effect.forkScoped,
+    Effect.forkScoped({ startImmediately: true }),
   );
 
   const connect = Ref.update(intent, (current) => ({

@@ -98,7 +98,6 @@ import {
 import { installShowcaseCapture } from "./features/showcase/ShowcaseCaptureCoordinator";
 import { prepareNativeShowcaseCapture } from "./features/showcase/nativeShowcaseScene";
 import { ThreadArrangementHost } from "./features/threads/ThreadArrangementSheet";
-import { isDraftThreadRoute } from "./features/threads/thread-route-state";
 import { GlobalVoiceInputControl } from "./features/voice-input/GlobalVoiceInputControl";
 import { I18nProvider } from "./i18n/I18nProvider";
 import { DEFAULT_LOCALE } from "./i18n/locales";
@@ -213,9 +212,7 @@ function handleNavigationStateChange(state: NavigationState | undefined): void {
     const activeRoute = state.routes[state.index];
     if (activeRoute && activeRoute.name !== "Home") {
       settleLaunchSplashHomeRows();
-      if (activeRoute.name !== "Thread" || isDraftThreadRoute(activeRoute)) {
-        markLaunchNonHomeRoutePainted();
-      }
+      markLaunchNonHomeRoutePainted();
     }
     setAgentNotificationPathname(workspaceLocationFromState(state).pathname);
     recordAppShortcutNavigationState(state);

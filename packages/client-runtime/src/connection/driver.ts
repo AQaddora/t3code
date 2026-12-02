@@ -225,6 +225,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
                 );
               }),
             ),
+            { startImmediately: true },
           );
           return { routeScope, fiber, adopt: held.adopt, closed };
         });
@@ -235,7 +236,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
   const checks = yield* Effect.forEach(routes, (route, index) =>
     index === earlyIndex && early !== undefined
       ? Effect.undefined
-      : Effect.forkChild(checkRoute(route)),
+      : Effect.forkChild(checkRoute(route), { startImmediately: true }),
   );
   // In two parts: a busy JS thread runs a late timer before the answers that queued behind it.
   // The second part gives a check that answered in time its turn before the route goes silent.

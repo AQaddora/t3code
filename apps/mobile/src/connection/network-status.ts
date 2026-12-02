@@ -20,18 +20,14 @@ const readNetworkStatus = () =>
 
 // Started with the module, before the registry asks. Until it answers, the status is unknown,
 // which connects as the network allows without blocking boot on an async native IPC read.
-let bootStatus: "unknown" | "offline" | "online" | undefined;
+let latestStatus: "unknown" | "offline" | "online" | undefined;
 const bootStatusRead = readNetworkStatus().then((status) => {
-  bootStatus = status;
+  latestStatus ??= status;
   return status;
 });
 
 export const layer = Connectivity.layer({
-  status: Effect.suspend(() =>
-    bootStatus === undefined
-      ? Effect.succeed("unknown" as const)
-      : Effect.promise(readNetworkStatus),
-  ),
+  status: Effect.sync(() => latestStatus ?? "unknown"),
   changes: Stream.callback((queue) =>
     Effect.acquireRelease(
       Effect.sync(() => {
@@ -40,12 +36,15 @@ export const layer = Connectivity.layer({
         // A subscriber may have read "unknown" before the launch read answered, and the
         // listener below reports only later changes, so each one starts with the status now.
         // A change heard first is newer than this read's answer.
-        void (bootStatus === undefined ? bootStatusRead : readNetworkStatus()).then((status) => {
+        void (latestStatus === undefined ? bootStatusRead : readNetworkStatus()).then((status) => {
+          if (!heardChange) latestStatus = status;
           if (active && !heardChange) Queue.offerUnsafe(queue, status);
         });
         const networkSubscription = Network.addNetworkStateListener((state) => {
           heardChange = true;
-          Queue.offerUnsafe(queue, networkStatus(state));
+          const next = networkStatus(state);
+          latestStatus = next;
+          Queue.offerUnsafe(queue, next);
         });
         const appStateSubscription = AppState.addEventListener("change", (state) => {
           if (state !== "active") {
@@ -55,7 +54,9 @@ export const layer = Connectivity.layer({
             .then((current) => {
               if (active) {
                 heardChange = true;
-                Queue.offerUnsafe(queue, networkStatus(current));
+                const next = networkStatus(current);
+                latestStatus = next;
+                Queue.offerUnsafe(queue, next);
               }
             })
             .catch(() => undefined);

@@ -1230,7 +1230,7 @@ export const make = Effect.gen(function* () {
   );
   yield* connectivity.changes.pipe(
     Stream.runForEach((status) => SubscriptionRef.set(networkStatus, status)),
-    Effect.forkScoped,
+    Effect.forkScoped({ startImmediately: true }),
   );
 
   const setCompatibility = Effect.fn("EnvironmentRegistry.setCompatibility")(function* (

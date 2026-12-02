@@ -772,7 +772,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         ]).pipe(Effect.asVoid);
       }),
     );
-    yield* serverConfigSource.pipe(Effect.forkScoped);
+    yield* serverConfigSource.pipe(Effect.forkScoped({ startImmediately: true }));
     // Finalizers run in reverse, so this is set before the fork above is interrupted.
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {

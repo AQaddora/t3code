@@ -1470,7 +1470,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             ),
       ),
     );
-  yield* Effect.forkScoped(followThread());
+  yield* Effect.forkScoped(followThread(), { startImmediately: true });
 
   return state;
 });
