@@ -136,6 +136,8 @@ overrides:
   react-native-webview: 14.0.1
   react-native-svg: 15.16.1
   gt-react-native: 11.4.18
+  "@generaltranslation/react-core": 11.4.18
+  uniwind: 1.13.2
   app-builder-lib: 26.16.1
   electron-updater: 6.8.9
   "@opencode-ai/sdk": 1.15.13
@@ -328,6 +330,12 @@ patchedDependencies:
   # The v2 SSE reader rescanned its whole buffer on every chunk, so one large OpenCode event
   # (tens of MB) blocked the server's event loop for seconds; it now scans only new text.
   "@opencode-ai/sdk@1.15.13": patches/@opencode-ai__sdk@1.15.13.patch
+  # Intern ScopedVariables cache keys, fast-path unstyled native View/Text and simple store keys,
+  # cache culori parsing per CSS variable, and skip redundant initial useResolveClassNames work.
+  uniwind@1.13.2: patches/uniwind@1.13.2.patch
+  # Bind gt/m once in InternalGTProvider when dev hot reload is inactive so useGT/useMessages
+  # read context directly instead of mounting 14 hooks per caller.
+  "@generaltranslation/react-core@11.4.18": patches/@generaltranslation__react-core@11.4.18.patch
 
 # Unmet peers fail resolution, so a pin outside a dependency's peer range is
 # caught when the lockfile changes instead of scrolling past as a warning.

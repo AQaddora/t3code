@@ -1,20 +1,195 @@
+diff --git a/dist/isEncodedTranslationOptions-CmlRuckr.mjs b/dist/isEncodedTranslationOptions-CmlRuckr.mjs
+index 4907962913b5b4c2adc4cd3b7f0bc80f5442fcee..58ee888c3938eafa7205e00d5e7ca7b2d07804f3 100644
+--- a/dist/isEncodedTranslationOptions-CmlRuckr.mjs
++++ b/dist/isEncodedTranslationOptions-CmlRuckr.mjs
+@@ -5,11 +5,40 @@ import { decode } from "generaltranslation/internal";
+ * @param encodedMsg The message to decode.
+ * @returns The decoded options.
+ */
++// T3 patch: cache decoded options (shared with encodeMsg), fast-reject non-JSON tails, and reuse TextDecoder.
++const MAX_DECODED_OPTIONS_CACHE = 2e3;
++const decodedOptionsCache = /* @__PURE__ */ new Map();
++let sharedTextDecoder;
++function cacheDecodedOptions(encodedMsg, options) {
++	if (decodedOptionsCache.size >= MAX_DECODED_OPTIONS_CACHE) {
++		const oldest = decodedOptionsCache.keys().next().value;
++		if (oldest !== void 0) decodedOptionsCache.delete(oldest);
++	}
++	decodedOptionsCache.set(encodedMsg, options);
++}
++function decodeBase64Utf8(base64) {
++	if (typeof Buffer !== "undefined") return Buffer.from(base64, "base64").toString("utf8");
++	if (typeof atob === "function" && typeof TextDecoder === "function") {
++		const binary = atob(base64);
++		const bytes = new Uint8Array(binary.length);
++		for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
++		if (!sharedTextDecoder) sharedTextDecoder = new TextDecoder();
++		return sharedTextDecoder.decode(bytes);
++	}
++	return decode(base64);
++}
+ function decodeOptions(encodedMsg) {
+-	if (encodedMsg.lastIndexOf(":") === -1) return null;
+-	const optionsEncoding = encodedMsg.slice(encodedMsg.lastIndexOf(":") + 1);
++	if (typeof encodedMsg !== "string") return null;
++	const cached = decodedOptionsCache.get(encodedMsg);
++	if (cached !== void 0) return cached;
++	const colonIndex = encodedMsg.lastIndexOf(":");
++	if (colonIndex === -1) return null;
++	const optionsEncoding = encodedMsg.slice(colonIndex + 1);
++	if (!(optionsEncoding.startsWith("ey") || optionsEncoding.startsWith("e3"))) return null;
+ 	try {
+-		return JSON.parse(decode(optionsEncoding));
++		const parsed = JSON.parse(decodeBase64Utf8(optionsEncoding));
++		cacheDecodedOptions(encodedMsg, parsed);
++		return parsed;
+ 	} catch {
+ 		return null;
+ 	}
+@@ -24,6 +53,6 @@ function isEncodedTranslationOptions(decodedOptions) {
+ 	return typeof decodedOptions.$_hash === "string" && typeof decodedOptions.$_source === "string";
+ }
+ //#endregion
+-export { decodeOptions as n, isEncodedTranslationOptions as t };
++export { cacheDecodedOptions as r, decodeOptions as n, isEncodedTranslationOptions as t };
+ 
+ //# sourceMappingURL=isEncodedTranslationOptions-CmlRuckr.mjs.map
+\ No newline at end of file
+diff --git a/dist/isEncodedTranslationOptions-ab8RTutO.cjs b/dist/isEncodedTranslationOptions-ab8RTutO.cjs
+index b13c6b0cd2a5576aabe322ff1274aeab3a7f2668..d58b0dbae17ab97da25b2b1cf4f62fc8392f3b10 100644
+--- a/dist/isEncodedTranslationOptions-ab8RTutO.cjs
++++ b/dist/isEncodedTranslationOptions-ab8RTutO.cjs
+@@ -5,11 +5,40 @@ let generaltranslation_internal = require("generaltranslation/internal");
+ * @param encodedMsg The message to decode.
+ * @returns The decoded options.
+ */
++// T3 patch: cache decoded options (shared with encodeMsg), fast-reject non-JSON tails, and reuse TextDecoder.
++const MAX_DECODED_OPTIONS_CACHE = 2e3;
++const decodedOptionsCache = /* @__PURE__ */ new Map();
++let sharedTextDecoder;
++function cacheDecodedOptions(encodedMsg, options) {
++	if (decodedOptionsCache.size >= MAX_DECODED_OPTIONS_CACHE) {
++		const oldest = decodedOptionsCache.keys().next().value;
++		if (oldest !== void 0) decodedOptionsCache.delete(oldest);
++	}
++	decodedOptionsCache.set(encodedMsg, options);
++}
++function decodeBase64Utf8(base64) {
++	if (typeof Buffer !== "undefined") return Buffer.from(base64, "base64").toString("utf8");
++	if (typeof atob === "function" && typeof TextDecoder === "function") {
++		const binary = atob(base64);
++		const bytes = new Uint8Array(binary.length);
++		for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
++		if (!sharedTextDecoder) sharedTextDecoder = new TextDecoder();
++		return sharedTextDecoder.decode(bytes);
++	}
++	return (0, generaltranslation_internal.decode)(base64);
++}
+ function decodeOptions(encodedMsg) {
+-	if (encodedMsg.lastIndexOf(":") === -1) return null;
+-	const optionsEncoding = encodedMsg.slice(encodedMsg.lastIndexOf(":") + 1);
++	if (typeof encodedMsg !== "string") return null;
++	const cached = decodedOptionsCache.get(encodedMsg);
++	if (cached !== void 0) return cached;
++	const colonIndex = encodedMsg.lastIndexOf(":");
++	if (colonIndex === -1) return null;
++	const optionsEncoding = encodedMsg.slice(colonIndex + 1);
++	if (!(optionsEncoding.startsWith("ey") || optionsEncoding.startsWith("e3"))) return null;
+ 	try {
+-		return JSON.parse((0, generaltranslation_internal.decode)(optionsEncoding));
++		const parsed = JSON.parse(decodeBase64Utf8(optionsEncoding));
++		cacheDecodedOptions(encodedMsg, parsed);
++		return parsed;
+ 	} catch {
+ 		return null;
+ 	}
+@@ -24,6 +53,12 @@ function isEncodedTranslationOptions(decodedOptions) {
+ 	return typeof decodedOptions.$_hash === "string" && typeof decodedOptions.$_source === "string";
+ }
+ //#endregion
++Object.defineProperty(exports, "cacheDecodedOptions", {
++	enumerable: true,
++	get: function() {
++		return cacheDecodedOptions;
++	}
++});
+ Object.defineProperty(exports, "decodeOptions", {
+ 	enumerable: true,
+ 	get: function() {
+diff --git a/dist/msgString-C-b5XBju.mjs b/dist/msgString-C-b5XBju.mjs
+index c2743e52f71bbc5bfcd9a0d1dbaeaff577731d45..64ef351ab2517054cef027bfb3de1366c9324fe5 100644
+--- a/dist/msgString-C-b5XBju.mjs
++++ b/dist/msgString-C-b5XBju.mjs
+@@ -1,9 +1,12 @@
+ import { encode } from "generaltranslation/internal";
+ import { hashSource } from "generaltranslation/id";
++import { r as cacheDecodedOptions } from "./isEncodedTranslationOptions-CmlRuckr.mjs";
+ //#region src/translation-functions/msg/encodeMsg.ts
+ /** Encodes message metadata for later resolution by an `m` function. */
+ function encodeMsg(message, options) {
+-	return `${message}:${encode(JSON.stringify(options))}`;
++	const encoded = `${message}:${encode(JSON.stringify(options))}`;
++	cacheDecodedOptions(encoded, options);
++	return encoded;
+ }
+ //#endregion
+ //#region src/utils/hashStringMessage.ts
+diff --git a/dist/msgString-CSHG5PMt.cjs b/dist/msgString-CSHG5PMt.cjs
+index 7101eeb8c6e809c456136ef5fb0a6b43b99e67f8..90bdf9f27e878154c04882feef7c3ddb0b682147 100644
+--- a/dist/msgString-CSHG5PMt.cjs
++++ b/dist/msgString-CSHG5PMt.cjs
+@@ -1,9 +1,12 @@
+ let generaltranslation_internal = require("generaltranslation/internal");
+ let generaltranslation_id = require("generaltranslation/id");
++const require_isEncodedTranslationOptions = require("./isEncodedTranslationOptions-ab8RTutO.cjs");
+ //#region src/translation-functions/msg/encodeMsg.ts
+ /** Encodes message metadata for later resolution by an `m` function. */
+ function encodeMsg(message, options) {
+-	return `${message}:${(0, generaltranslation_internal.encode)(JSON.stringify(options))}`;
++	const encoded = `${message}:${(0, generaltranslation_internal.encode)(JSON.stringify(options))}`;
++	require_isEncodedTranslationOptions.cacheDecodedOptions(encoded, options);
++	return encoded;
+ }
+ //#endregion
+ //#region src/utils/hashStringMessage.ts
 diff --git a/dist/versionId-BDwkPmu8.mjs b/dist/versionId-BDwkPmu8.mjs
-index 48cc2687aec4b8ba06db2295bec60e95dfaf624f..714172248fd680ae708de7524fd89e1a674bd649 100644
+index 48cc2687aec4b8ba06db2295bec60e95dfaf624f..6ef33946756844b79ffbe57af9eeb7cd18a6f99c 100644
 --- a/dist/versionId-BDwkPmu8.mjs
 +++ b/dist/versionId-BDwkPmu8.mjs
-@@ -398,8 +398,11 @@ function formatMessage$1(encodedMsg, variables, locales, dataFormat) {
+@@ -398,9 +398,32 @@ function formatMessage$1(encodedMsg, variables, locales, dataFormat) {
  * @param {TranslationOptions} options - The options to interpolate.
  * @returns {string} - The interpolated message.
  */
-+// T3 patch: text without ICU syntax formats to itself, so skip parsing it on every render.
++// T3 patch: fast-path plain text and simple {ident} placeholders without invoking the ICU parser.
 +const ICU_SYNTAX = /[{}<]|''/;
++const SIMPLE_ICU_MSG = /^(?:[^{}'<]|'(?![{}'<#])|\{[a-zA-Z0-9_]+\})*$/;
++const SIMPLE_ICU_VAR = /\{([a-zA-Z0-9_]+)\}/g;
  function interpolateIcuMessage(encodedMsg, options) {
  	if (!encodedMsg) return encodedMsg;
-+	if (typeof encodedMsg === "string" && options.$maxChars == null && !ICU_SYNTAX.test(encodedMsg)) return encodedMsg;
  	const source = options.$_fallback;
++	if (typeof encodedMsg === "string" && options.$maxChars == null) {
++		if (!ICU_SYNTAX.test(encodedMsg)) return encodedMsg;
++		if (!(source && source.includes("_gt_")) && SIMPLE_ICU_MSG.test(encodedMsg)) {
++			let needsFullParser = false;
++			const replaced = encodedMsg.replace(SIMPLE_ICU_VAR, (_, key) => {
++				if (!Object.prototype.hasOwnProperty.call(options, key)) {
++					needsFullParser = true;
++					return "";
++				}
++				const val = options[key];
++				if (typeof val === "string") return val;
++				if (typeof val === "number") return String(val);
++				if (val == null) return "";
++				needsFullParser = true;
++				return "";
++			});
++			if (!needsFullParser) return replaced;
++		}
++	}
  	const variables = extractVariables(options);
  	try {
-@@ -637,16 +640,23 @@ function resolveCanonicalLocale$1(locale) {
+ 		const declaredVars = extractVars(source || "");
+@@ -637,16 +660,23 @@ function resolveCanonicalLocale$1(locale) {
  /**
  * Hash a message string
  */
@@ -40,22 +215,43 @@ index 48cc2687aec4b8ba06db2295bec60e95dfaf624f..714172248fd680ae708de7524fd89e1a
  //#endregion
  //#region src/helpers/versionId.ts
 diff --git a/dist/versionId-WIgaTRdx.cjs b/dist/versionId-WIgaTRdx.cjs
-index 6626b2916861acaf5c2094f88e730feaebacd188..3c7cbcbf375bf1c729af2932e9aa50f28586a2e2 100644
+index 6626b2916861acaf5c2094f88e730feaebacd188..a38f607931b69194b347636c6d640b78d471c344 100644
 --- a/dist/versionId-WIgaTRdx.cjs
 +++ b/dist/versionId-WIgaTRdx.cjs
-@@ -398,8 +398,11 @@ function formatMessage(encodedMsg, variables, locales, dataFormat) {
+@@ -398,9 +398,32 @@ function formatMessage(encodedMsg, variables, locales, dataFormat) {
  * @param {TranslationOptions} options - The options to interpolate.
  * @returns {string} - The interpolated message.
  */
-+// T3 patch: text without ICU syntax formats to itself, so skip parsing it on every render.
++// T3 patch: fast-path plain text and simple {ident} placeholders without invoking the ICU parser.
 +const ICU_SYNTAX = /[{}<]|''/;
++const SIMPLE_ICU_MSG = /^(?:[^{}'<]|'(?![{}'<#])|\{[a-zA-Z0-9_]+\})*$/;
++const SIMPLE_ICU_VAR = /\{([a-zA-Z0-9_]+)\}/g;
  function interpolateIcuMessage(encodedMsg, options) {
  	if (!encodedMsg) return encodedMsg;
-+	if (typeof encodedMsg === "string" && options.$maxChars == null && !ICU_SYNTAX.test(encodedMsg)) return encodedMsg;
  	const source = options.$_fallback;
++	if (typeof encodedMsg === "string" && options.$maxChars == null) {
++		if (!ICU_SYNTAX.test(encodedMsg)) return encodedMsg;
++		if (!(source && source.includes("_gt_")) && SIMPLE_ICU_MSG.test(encodedMsg)) {
++			let needsFullParser = false;
++			const replaced = encodedMsg.replace(SIMPLE_ICU_VAR, (_, key) => {
++				if (!Object.prototype.hasOwnProperty.call(options, key)) {
++					needsFullParser = true;
++					return "";
++				}
++				const val = options[key];
++				if (typeof val === "string") return val;
++				if (typeof val === "number") return String(val);
++				if (val == null) return "";
++				needsFullParser = true;
++				return "";
++			});
++			if (!needsFullParser) return replaced;
++		}
++	}
  	const variables = extractVariables(options);
  	try {
-@@ -637,16 +640,23 @@ function resolveCanonicalLocale(locale) {
+ 		const declaredVars = (0, generaltranslation_internal.extractVars)(source || "");
+@@ -637,16 +660,23 @@ function resolveCanonicalLocale(locale) {
  /**
  * Hash a message string
  */

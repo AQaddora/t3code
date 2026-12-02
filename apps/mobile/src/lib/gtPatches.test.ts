@@ -1,0 +1,391 @@
+import * as NodeChildProcess from "node:child_process";
+import * as NodeURL from "node:url";
+import { describe, expect, it } from "vite-plus/test";
+
+const MOBILE_ROOT = NodeURL.fileURLToPath(new URL("../../", import.meta.url));
+
+function runMobileNode(script: string): string {
+  return NodeChildProcess.execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: MOBILE_ROOT,
+    encoding: "utf8",
+  }).trim();
+}
+
+describe("gt-i18n, @generaltranslation/format, gt-react-native, react-core, and uniwind patches", () => {
+  it("caches encodeMsg/decodeOptions, fast-rejects non-JSON tails, and fast-paths simple ICU vars", () => {
+    const raw = runMobileNode(`
+      import { createRequire } from "node:module";
+      const mobileReq = createRequire(process.cwd() + "/package.json");
+      const gtReq = createRequire(mobileReq.resolve("gt-react-native/package.json"));
+      const { msg, decodeOptions, gtFallback } = gtReq("gt-i18n");
+
+      const encoded = msg("Grove", { $context: "color theme name" });
+      const first = decodeOptions(encoded);
+      const second = decodeOptions(encoded);
+
+      // Uncached externally constructed encoded string still decodes and caches.
+      const external = "Hello:" + Buffer.from(JSON.stringify({ $_hash: "abc", $_source: "Hello" })).toString("base64");
+      const ext1 = decodeOptions(external);
+      const ext2 = decodeOptions(external);
+
+      console.log(JSON.stringify({
+        sameRefFromEncodeMsg: first === second && first.$_source === "Grove" && first.$context === "color theme name",
+        sameRefExternal: ext1 === ext2 && ext1.$_hash === "abc",
+        rejectsTime: decodeOptions("12:30"),
+        rejectsUrl: decodeOptions("https://example.com"),
+        rejectsNoColon: decodeOptions("plain"),
+        plain: gtFallback("Settings"),
+        simpleVar: gtFallback("Hello {name}, PR #{num}", { name: "Theo", num: 42 }),
+        apostropheVar: gtFallback("Can't open {file}", { file: "app.ts" }),
+        nullVar: gtFallback("Value: {v}", { v: null }),
+        plural: gtFallback("{n, plural, one {# thread} other {# threads}}", { n: 2 }),
+        escapedQuote: gtFallback("Literal '{name}'", { name: "x" }),
+        doubleQuote: gtFallback("It''s {name}", { name: "ready" }),
+      }));
+    `);
+
+    expect(JSON.parse(raw)).toEqual({
+      sameRefFromEncodeMsg: true,
+      sameRefExternal: true,
+      rejectsTime: null,
+      rejectsUrl: null,
+      rejectsNoColon: null,
+      plain: "Settings",
+      simpleVar: "Hello Theo, PR #42",
+      apostropheVar: "Can't open app.ts",
+      nullVar: "Value: ",
+      plural: "2 threads",
+      escapedQuote: "Literal {name}",
+      doubleQuote: "It's ready",
+    });
+  });
+
+  it("fast-paths LocaleConfig.requiresTranslation, _isSameDialect, and _isValidLocale without DisplayNames", () => {
+    const raw = runMobileNode(`
+      import { createRequire } from "node:module";
+      const mobileReq = createRequire(process.cwd() + "/package.json");
+      const gtReq = createRequire(mobileReq.resolve("gt-react-native/package.json"));
+      const { LocaleConfig, isSameDialect, isValidLocale } = gtReq("@generaltranslation/format");
+
+      const cfg = new LocaleConfig({
+        defaultLocale: "en",
+        locales: ["en", "es", "zh", "pt-BR", "fr", "de", "ja", "ko", "pl", "ru", "sv"],
+        customMapping: {},
+      });
+
+      let scopeChecks = 0;
+      const origCheck = cfg.isResolutionScopeCurrent.bind(cfg);
+      cfg.isResolutionScopeCurrent = (scope) => {
+        scopeChecks += 1;
+        return origCheck(scope);
+      };
+
+      const sameLocale = cfg.requiresTranslation("en", "en");
+      const es1 = cfg.requiresTranslation("es", "en");
+      const es2 = cfg.requiresTranslation("es", "en");
+      const es3 = cfg.requiresTranslation("es", "en");
+      const invalidWithDisplayNames = isValidLocale("zz");
+
+      // Simulate Hermes before DisplayNames polyfill is loaded.
+      const SavedDisplayNames = Intl.DisplayNames;
+      delete Intl.DisplayNames;
+      const enWithoutDisplayNames = isValidLocale("en");
+      const ptBrWithoutDisplayNames = isValidLocale("pt-BR");
+      const caEsWithoutDisplayNames = isValidLocale("ca-ES");
+      Intl.DisplayNames = SavedDisplayNames;
+
+      console.log(JSON.stringify({
+        sameLocale,
+        es1,
+        es2,
+        es3,
+        scopeChecks,
+        sameDialectEqual: isSameDialect("en", "en"),
+        sameDialectMatch: isSameDialect("en", "en-US"),
+        sameDialectMismatch: isSameDialect("en-GB", "en-US"),
+        invalidWithDisplayNames,
+        enWithoutDisplayNames,
+        ptBrWithoutDisplayNames,
+        caEsWithoutDisplayNames,
+      }));
+    `);
+
+    expect(JSON.parse(raw)).toEqual({
+      sameLocale: false,
+      es1: true,
+      es2: true,
+      es3: true,
+      scopeChecks: 0,
+      sameDialectEqual: true,
+      sameDialectMatch: true,
+      sameDialectMismatch: false,
+      invalidWithDisplayNames: false,
+      enWithoutDisplayNames: true,
+      ptBrWithoutDisplayNames: true,
+      caEsWithoutDisplayNames: true,
+    });
+  });
+
+  it("caches region/enableI18n on NativeConditionStore and resolves defaultLocale loadTranslations synchronously", () => {
+    const raw = runMobileNode(`
+      import { createRequire, registerHooks } from "node:module";
+      import { pathToFileURL } from "node:url";
+
+      const require = createRequire(process.cwd() + "/package.json");
+      const gtEntry = pathToFileURL(require.resolve("gt-react-native"));
+      const rnMock = "data:text/javascript," + encodeURIComponent(\`
+        export let getCalls = 0;
+        const store = new Map();
+        export const Platform = { OS: "ios" };
+        export const TurboModuleRegistry = {
+          getEnforcing: () => ({
+            getNativeLocales: () => ["en-US"],
+            nativeStoreGet: (key) => { getCalls += 1; return store.get(key) ?? null; },
+            nativeStoreSet: (key, value) => { store.set(key, value); },
+          }),
+        };
+      \`);
+      const hooks = registerHooks({
+        resolve(specifier, context, nextResolve) {
+          return specifier === "react-native"
+            ? { url: rnMock, shortCircuit: true }
+            : nextResolve(specifier, context);
+        },
+      });
+      const { initializeGT } = await import(new URL("./setup/initializeGT.js", gtEntry));
+      const { NativeConditionStore } = await import(new URL("./condition-store/NativeConditionStore.js", gtEntry));
+      const { getSyncTranslations, loadTranslations } = await import(new URL("./provider/loadTranslations.js", gtEntry));
+      const rn = await import(rnMock);
+      hooks.deregister();
+
+      initializeGT({
+        defaultLocale: "en",
+        locales: ["en", "es"],
+        loadTranslations: async (locale) => (locale === "es" ? { h1: "Hola" } : {}),
+      });
+
+      const store = new NativeConditionStore({ locale: "en", region: "US", enableI18n: true });
+      const callsAfterInit = rn.getCalls;
+      const r1 = store.getRegion();
+      const e1 = store.getEnableI18n();
+      store.updateRegion("GB");
+      store.updateEnableI18n(false);
+      const r2 = store.getRegion();
+      const e2 = store.getEnableI18n();
+      const callsAfterReads = rn.getCalls;
+
+      const syncEn = getSyncTranslations("en");
+      const enPromise = loadTranslations("en");
+      const syncEsBefore = getSyncTranslations("es");
+      const esResolved = await loadTranslations("es");
+      const syncEsAfter = getSyncTranslations("es");
+
+      console.log(JSON.stringify({
+        noExtraNativeReads: callsAfterReads === callsAfterInit,
+        r1,
+        e1,
+        r2,
+        e2,
+        syncEn,
+        enStatus: enPromise.status,
+        enValue: enPromise.value,
+        syncEsBefore: syncEsBefore === undefined,
+        esResolved,
+        syncEsAfter,
+      }));
+    `);
+
+    expect(JSON.parse(raw)).toEqual({
+      noExtraNativeReads: true,
+      r1: "US",
+      e1: true,
+      r2: "GB",
+      e2: false,
+      syncEn: {},
+      enStatus: "fulfilled",
+      enValue: {},
+      syncEsBefore: true,
+      esResolved: { h1: "Hola" },
+      syncEsAfter: { h1: "Hola" },
+    });
+  });
+
+  it("interns Uniwind ScopedVariables cache keys and caches createVarGetter color parsing", () => {
+    const raw = runMobileNode(`
+      import { createRequire } from "node:module";
+      import path from "node:path";
+      import { pathToFileURL } from "node:url";
+      const mobileReq = createRequire(process.cwd() + "/package.json");
+      const uniwindDir = path.dirname(mobileReq.resolve("uniwind/package.json"));
+      const { buildScopedVariablesContext } = await import(
+        pathToFileURL(path.join(uniwindDir, "dist/module/components/ScopedVariables/utils.js")).href
+      );
+      const { createVarGetter } = await import(
+        pathToFileURL(path.join(uniwindDir, "dist/module/core/native/native-utils.js")).href
+      );
+
+      const parent = { scopedTheme: null, rtl: null, variables: null };
+      const ctxA = buildScopedVariablesContext(parent, { "--color-a": "#ffffff", "--color-b": "#000000" });
+      const ctxB = buildScopedVariablesContext(parent, { "--color-b": "#000000", "--color-a": "#ffffff" });
+      const ctxC = buildScopedVariablesContext(parent, { "--color-a": "#111111" });
+
+      const getter = createVarGetter("rgba(255, 0, 0, 0.5)");
+      const numGetter = createVarGetter(16);
+
+      console.log(JSON.stringify({
+        keyA: ctxA.variables.__uniwindVariablesCacheKey,
+        keyB: ctxB.variables.__uniwindVariablesCacheKey,
+        keyC: ctxC.variables.__uniwindVariablesCacheKey,
+        colorFirst: getter(),
+        colorSecond: getter(),
+        num: numGetter(),
+      }));
+    `);
+
+    expect(JSON.parse(raw)).toEqual({
+      keyA: "v1",
+      keyB: "v1",
+      keyC: "v2",
+      colorFirst: "#ff000080",
+      colorSecond: "#ff000080",
+      num: 16,
+    });
+  });
+
+  it("memoizes processedActions and actionsHash together on [actions] in @react-native-menu/menu", () => {
+    const raw = runMobileNode(`
+      import { createRequire, registerHooks } from "node:module";
+      import path from "node:path";
+      import { pathToFileURL } from "node:url";
+
+      const mobileReq = createRequire(process.cwd() + "/package.json");
+      const menuDir = path.dirname(mobileReq.resolve("@react-native-menu/menu/package.json"));
+      const React = mobileReq("react");
+      const { renderToStaticMarkup } = mobileReq("react-dom/server");
+
+      const captured = [];
+      let processColorCalls = 0;
+      const rnMock = "data:text/javascript," + encodeURIComponent(\`
+        export let colorCalls = 0;
+        export const processColor = (v) => { colorCalls += 1; return v; };
+        export const requireNativeComponent = () => () => null;
+        export const findNodeHandle = () => null;
+        export const UIManager = { getViewManagerConfig: () => ({ Commands: { show: 0 } }), dispatchViewManagerCommand: () => {} };
+      \`);
+      const uiMenuMock = "data:text/javascript," + encodeURIComponent(\`
+        export const seen = [];
+        export default function UIMenuView(props) {
+          seen.push({ actions: props.actions, hash: props.actionsHash });
+          return null;
+        }
+      \`);
+
+      const hooks = registerHooks({
+        resolve(specifier, context, nextResolve) {
+          if (specifier === "react-native") return { url: rnMock, shortCircuit: true };
+          if (specifier === "./UIMenuView" && context.parentURL?.includes("@react-native-menu")) {
+            return { url: uiMenuMock, shortCircuit: true };
+          }
+          if (specifier === "./utils" && context.parentURL?.includes("@react-native-menu")) {
+            return nextResolve("./utils.js", context);
+          }
+          return nextResolve(specifier, context);
+        },
+      });
+      const { MenuView } = await import(pathToFileURL(path.join(menuDir, "lib/module/index.js")).href);
+      const uiMod = await import(uiMenuMock);
+      const rnMod = await import(rnMock);
+      hooks.deregister();
+
+      // Verify memoization inside a single React component instance across two state renders.
+      let rerender;
+      const actions = [{ id: "a", title: "Open", imageColor: "#fff" }];
+      const { JSDOM } = mobileReq("jsdom");
+      const dom = new JSDOM("<!doctype html><div id='root'></div>");
+      globalThis.window = dom.window;
+      globalThis.document = dom.window.document;
+      globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+      const { createRoot } = mobileReq("react-dom/client");
+      const root = createRoot(document.getElementById("root"));
+      function Harness({ tick }) {
+        return React.createElement(MenuView, { actions, title: "Menu " + tick });
+      }
+      React.act(() => root.render(React.createElement(Harness, { tick: 1 })));
+      const colorCallsAfterFirst = rnMod.colorCalls;
+      React.act(() => root.render(React.createElement(Harness, { tick: 2 })));
+      const colorCallsAfterSecond = rnMod.colorCalls;
+      React.act(() => root.unmount());
+
+      console.log(JSON.stringify({
+        sameProcessedRef: uiMod.seen[0].actions === uiMod.seen[1].actions,
+        sameHash: uiMod.seen[0].hash === uiMod.seen[1].hash && uiMod.seen[0].hash.length > 0,
+        noReprocessOnSameActions: colorCallsAfterSecond === colorCallsAfterFirst,
+      }));
+    `);
+
+    expect(JSON.parse(raw)).toEqual({
+      sameProcessedRef: true,
+      sameHash: true,
+      noReprocessOnSameActions: true,
+    });
+  });
+
+  it("memoizes bound gt/m in @generaltranslation/react-core InternalGTProvider", () => {
+    const raw = runMobileNode(`
+      import { createRequire } from "node:module";
+      const mobileReq = createRequire(process.cwd() + "/package.json");
+      const gtReq = createRequire(mobileReq.resolve("gt-react-native/package.json"));
+      const React = mobileReq("react");
+      const { renderToStaticMarkup } = mobileReq("react-dom/server");
+      const { I18nStore, ReactI18nCache, initializeI18nConfig, setI18nStore, setReactI18nCache, msg } = gtReq("@generaltranslation/react-core/pure");
+      const { InternalGTProvider } = gtReq("@generaltranslation/react-core/components");
+      const { useGT, useMessages } = gtReq("@generaltranslation/react-core/hooks");
+
+      const cfg = { defaultLocale: "en", locales: ["en", "es"] };
+      initializeI18nConfig(cfg, "SPA");
+      setReactI18nCache(new ReactI18nCache(cfg));
+      const store = new I18nStore();
+      setI18nStore(store);
+
+      const captured = [];
+      const encoded = msg("Settings", { $context: "nav" });
+      function Probe() {
+        const gt = useGT();
+        const m = useMessages();
+        captured.push({ gt, m, a: gt("Hello {name}", { name: "World" }), b: m(encoded) });
+        return null;
+      }
+
+      renderToStaticMarkup(
+        React.createElement(
+          InternalGTProvider,
+          {
+            locale: "en",
+            enableI18n: true,
+            translations: { en: {} },
+            i18nStore: store,
+            setLocale: () => {},
+            setRegion: () => {},
+            setEnableI18n: () => {},
+          },
+          React.createElement(Probe),
+          React.createElement(Probe),
+        ),
+      );
+
+      console.log(JSON.stringify({
+        sharedGtRef: captured[0].gt === captured[1].gt,
+        sharedMRef: captured[0].m === captured[1].m,
+        a: captured[0].a,
+        b: captured[0].b,
+      }));
+    `);
+
+    expect(JSON.parse(raw)).toEqual({
+      sharedGtRef: true,
+      sharedMRef: true,
+      a: "Hello World",
+      b: "Settings",
+    });
+  });
+});
