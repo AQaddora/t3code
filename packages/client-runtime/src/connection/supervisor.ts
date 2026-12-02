@@ -79,7 +79,7 @@ const FRAME_CHECK_EVERY = "50 millis";
 const UNANSWERED_REQUEST_CHECK_EVERY = "1 second";
 // Off the LAN one lost packet can stall a live socket briefly, so a non-wake
 // remote silent-socket check waits this long after the host answers afresh.
-const REMOTE_SILENT_SOCKET_AFTER = "750 millis";
+const REMOTE_SILENT_SOCKET_AFTER = Duration.millis(1200);
 // A socket close right after AppState -> active wake is an OS-killed suspended socket,
 // so reconnect immediately (0ms) instead of sleeping through SESSION_LOSS_RETRY_DELAY_MS.
 const POST_WAKE_FAST_RECONNECT_WINDOW_NS = Duration.toNanosUnsafe("2 seconds");
@@ -976,6 +976,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   // loopback server).
   const monitorConnectedLease = Effect.fnUntraced(function* (
     lease: ConnectedLease,
+    onAdopt: (replacement: SpeculativeReplacement) => void,
   ): Effect.fn.Return<MonitorLeaseResult, ConnectionAttemptError, Scope.Scope> {
     // A probe answers an explicit retry here, so the retry must not also reset
     // the backoff of a later, unrelated failure.
@@ -1030,7 +1031,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
 
       const probeOutcome = yield* Effect.gen(function* () {
         yield* Ref.set(probeUnanswered, true);
-        const framesAtStart = yield* lease.session.inboundFrames;
+        let framesAtStart = yield* lease.session.inboundFrames;
         let probe: Fiber.Fiber<void, ConnectionAttemptError> | undefined = yield* Effect.forkScoped(
           lease.session.probe,
         );
@@ -1057,14 +1058,16 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           | undefined;
         let adopted = false;
 
-        const cancelSpeculative = Effect.suspend(() => {
-          const current = speculative;
-          speculative = undefined;
-          if (current === undefined) return Effect.void;
-          return Fiber.interrupt(current.fiber).pipe(
-            Effect.andThen(releaseLeaseScope(current.scope, Exit.void)),
-          );
-        });
+        const cancelSpeculative = Effect.uninterruptible(
+          Effect.suspend(() => {
+            const current = speculative;
+            speculative = undefined;
+            if (current === undefined) return Effect.void;
+            return Fiber.interrupt(current.fiber).pipe(
+              Effect.andThen(releaseLeaseScope(current.scope, Exit.void)),
+            );
+          }),
+        );
 
         const cancelGraceAndFrameWatcher = Effect.suspend(() =>
           Effect.all(
@@ -1112,8 +1115,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         );
 
         const armSpeculativeRace = Effect.fnUntraced(function* (immediate: boolean) {
-          if (frameSeenSinceWake || speculativeStarted) return;
+          if (frameSeenSinceWake) return;
           if (probe?.pollUnsafe() !== undefined) return;
+          yield* ensureFrameWatcher;
+          if (speculativeStarted) return;
           // Speculative replacement supersedes any running silent-socket check so
           // checkHost cannot prematurely abort an in-flight replacement dial.
           if (silentSocket !== undefined) {
@@ -1121,7 +1126,6 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
             silentSocket = undefined;
             yield* Fiber.interrupt(runningSilent);
           }
-          yield* ensureFrameWatcher;
           if (immediate) {
             if (speculativeGraceTimer !== undefined) {
               const timer = speculativeGraceTimer;
@@ -1249,8 +1253,11 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
                   (probeExit !== undefined && Exit.isSuccess(probeExit)) ||
                   (yield* isSessionClosed(candidate.lease.session))
                 ) {
-                  yield* releaseLeaseScope(completed.scope, Exit.void);
-                  speculative = undefined;
+                  yield* Effect.uninterruptible(
+                    Effect.sync(() => {
+                      speculative = undefined;
+                    }).pipe(Effect.andThen(releaseLeaseScope(completed.scope, Exit.void))),
+                  );
                   if (probeExit !== undefined && Exit.isSuccess(probeExit)) {
                     probe = undefined;
                     yield* Ref.set(probeUnanswered, false);
@@ -1264,16 +1271,28 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
                   }
                   continue;
                 }
-                speculative = undefined;
-                adopted = true;
+                const replacement: SpeculativeReplacement = {
+                  active: candidate,
+                  scope: completed.scope,
+                };
+                yield* Effect.uninterruptible(
+                  Effect.sync(() => {
+                    speculative = undefined;
+                    adopted = true;
+                    onAdopt(replacement);
+                  }),
+                );
                 return {
                   _tag: "Adopted",
-                  replacement: { active: candidate, scope: completed.scope },
+                  replacement,
                 } as const satisfies MonitorLeaseResult;
               }
               yield* logUnexpectedFailure("attempt", probeEvent.exit.cause);
-              yield* releaseLeaseScope(completed.scope, probeEvent.exit);
-              speculative = undefined;
+              yield* Effect.uninterruptible(
+                Effect.sync(() => {
+                  speculative = undefined;
+                }).pipe(Effect.andThen(releaseLeaseScope(completed.scope, probeEvent.exit))),
+              );
               if (!frameSeenSinceWake && silentSocket === undefined) {
                 yield* startSilentSocketCheck;
               }
@@ -1349,17 +1368,37 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
               if (isApplicationActiveSignal(probeEvent.signal)) {
                 notifyVerifiedOnProbeSuccess = true;
               }
-              if (isLongResume(probeEvent.signal) && !longResume) {
-                longResume = true;
-                wakeProbeStartedAt = yield* Clock.monotonicTimeNanos;
-              } else if (isShortResumeProbe(probeEvent.signal) && !shortProbe && !longResume) {
-                shortProbe = true;
-                wakeProbeStartedAt = yield* Clock.monotonicTimeNanos;
+              const freshLongResume = isLongResume(probeEvent.signal);
+              const freshShortProbe = isShortResumeProbe(probeEvent.signal);
+              if (freshLongResume || freshShortProbe) {
+                framesAtStart = yield* lease.session.inboundFrames;
+                frameSeenSinceWake = false;
+                if (frameWatcher !== undefined) {
+                  const watcher = frameWatcher;
+                  frameWatcher = undefined;
+                  yield* Fiber.interrupt(watcher);
+                }
+                if (freshLongResume) {
+                  longResume = true;
+                  wakeProbeStartedAt = yield* Clock.monotonicTimeNanos;
+                  yield* cancelSpeculative;
+                  speculativeStarted = false;
+                } else {
+                  if (!longResume) {
+                    shortProbe = true;
+                    wakeProbeStartedAt = yield* Clock.monotonicTimeNanos;
+                  }
+                  if (speculative === undefined) {
+                    speculativeStarted = false;
+                  }
+                }
               }
               yield* armSilentSocketCheck(probeEvent.signal);
               const signalDeadline =
                 (yield* Clock.monotonicTimeNanos) + Duration.toNanosUnsafe(signalTimeout);
-              if (signalDeadline < deadline) deadline = signalDeadline;
+              if (freshLongResume || signalDeadline < deadline) {
+                deadline = signalDeadline;
+              }
             }
           }
         }).pipe(Effect.ensuring(cleanupProbeCycle));
@@ -1533,57 +1572,81 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       yield* options?.rememberRoute?.(activeRouteId) ?? Effect.void;
     }
 
-    const connectedExit = yield* Effect.raceFirst(
-      connectedLease.session.closed.pipe(
-        Effect.mapError((error): TracedAttemptFailure => ({
-          error,
-          attemptSpan: active.attemptSpan,
-        })),
-      ),
-      monitorConnectedLease(connectedLease).pipe(
-        Effect.mapError((error): TracedAttemptFailure => ({
-          error,
-          attemptSpan: active.attemptSpan,
-        })),
-      ),
-    ).pipe(Effect.exit);
-    const connectedForMs = (yield* Clock.currentTimeMillis) - connectedAt;
-    if (Exit.isSuccess(connectedExit)) {
-      if (connectedExit.value._tag === "Adopted") {
+    let pendingAdoption: SpeculativeReplacement | undefined;
+    return yield* Effect.gen(function* () {
+      const connectedExit = yield* Effect.raceFirst(
+        connectedLease.session.closed.pipe(
+          Effect.mapError((error): TracedAttemptFailure => ({
+            error,
+            attemptSpan: active.attemptSpan,
+          })),
+        ),
+        monitorConnectedLease(connectedLease, (replacement) => {
+          pendingAdoption = replacement;
+        }).pipe(
+          Effect.mapError((error): TracedAttemptFailure => ({
+            error,
+            attemptSpan: active.attemptSpan,
+          })),
+        ),
+      ).pipe(Effect.exit);
+      const connectedForMs = (yield* Clock.currentTimeMillis) - connectedAt;
+      if (pendingAdoption !== undefined) {
+        const replacement = pendingAdoption;
+        pendingAdoption = undefined;
         return {
           _tag: "Replaced",
           stable: connectedForMs >= BACKOFF_RESET_AFTER_MS,
-          replacement: connectedExit.value.replacement,
+          replacement,
         } satisfies AttemptOutcome;
       }
-      return {
-        _tag: "Interrupted",
-        established: true,
-        stable: connectedForMs >= BACKOFF_RESET_AFTER_MS,
-        resetRetry: connectedExit.value.resetRetry,
-      } satisfies AttemptOutcome;
-    }
-    yield* logUnexpectedFailure("attempt", connectedExit.cause);
-    const outcome = failureFromCause(
-      target,
-      connectedExit.cause,
-      true,
-      connectedForMs >= BACKOFF_RESET_AFTER_MS,
+      if (Exit.isSuccess(connectedExit)) {
+        if (connectedExit.value._tag === "Adopted") {
+          return {
+            _tag: "Replaced",
+            stable: connectedForMs >= BACKOFF_RESET_AFTER_MS,
+            replacement: connectedExit.value.replacement,
+          } satisfies AttemptOutcome;
+        }
+        return {
+          _tag: "Interrupted",
+          established: true,
+          stable: connectedForMs >= BACKOFF_RESET_AFTER_MS,
+          resetRetry: connectedExit.value.resetRetry,
+        } satisfies AttemptOutcome;
+      }
+      yield* logUnexpectedFailure("attempt", connectedExit.cause);
+      const outcome = failureFromCause(
+        target,
+        connectedExit.cause,
+        true,
+        connectedForMs >= BACKOFF_RESET_AFTER_MS,
+      );
+      yield* Effect.void.pipe(
+        Effect.withSpan("EnvironmentSupervisor.connectionLost", {
+          root: true,
+          attributes: {
+            "environment.id": target.environmentId,
+            "environment.label": target.label,
+            "environment.target.kind": target._tag,
+            "connection.connected_ms": connectedForMs,
+            "connection.failure.reason": outcome.failure.error.reason,
+            "connection.failure.detail": outcome.failure.error.detail,
+          },
+        }),
+      );
+      return outcome;
+    }).pipe(
+      Effect.ensuring(
+        Effect.suspend(() => {
+          const orphaned = pendingAdoption;
+          pendingAdoption = undefined;
+          return orphaned === undefined
+            ? Effect.void
+            : releaseLeaseScope(orphaned.scope, Exit.void);
+        }),
+      ),
     );
-    yield* Effect.void.pipe(
-      Effect.withSpan("EnvironmentSupervisor.connectionLost", {
-        root: true,
-        attributes: {
-          "environment.id": target.environmentId,
-          "environment.label": target.label,
-          "environment.target.kind": target._tag,
-          "connection.connected_ms": connectedForMs,
-          "connection.failure.reason": outcome.failure.error.reason,
-          "connection.failure.detail": outcome.failure.error.detail,
-        },
-      }),
-    );
-    return outcome;
   });
 
   const waitForRetrySignal = Effect.fnUntraced(function* (delayMs: number) {
