@@ -649,6 +649,17 @@ const NON_ASCII = /[\u0080-\uffff]/;
 // A message token shorter than this must start a word: "fts" is not in "drafts".
 const MESSAGE_WORD_START_LENGTH = 4;
 const MESSAGE_PREFIX = 0.8;
+const CODE_BLOCK_DUMP_PENALTY = 0.05;
+
+/**
+ * Gently demotes an assistant match that only appears inside a fenced code block
+ * of a long message, keeping it inside the word-match tier.
+ */
+export function dampCodeBlockQuality(quality: number): number {
+  return quality > MESSAGE_PREFIX
+    ? Math.max(MESSAGE_PREFIX, quality - CODE_BLOCK_DUMP_PENALTY)
+    : quality;
+}
 
 function startsWordAt(text: string, index: number): boolean {
   const character = text[index]!;
@@ -741,6 +752,46 @@ export interface MessageMatch {
   readonly quality: number;
   /** Where a snippet should start to show the match. */
   readonly offset: number;
+}
+
+const FENCE_OPEN = /^[ ]{0,3}(`{3,}|~{3,})/;
+
+/** Whether `offset` sits inside a fenced Markdown code block in `text`. */
+export function isOffsetInFencedCodeBlock(text: string, offset: number): boolean {
+  if (offset <= 0 || (!text.includes("```") && !text.includes("~~~"))) return false;
+  const limit = Math.min(offset, text.length);
+  let fenceChar = "";
+  let fenceLength = 0;
+  let lineStart = 0;
+  while (lineStart < limit) {
+    const newline = text.indexOf("\n", lineStart);
+    const lineEnd = newline === -1 ? text.length : newline;
+    const line = text.slice(lineStart, lineEnd);
+    if (fenceLength === 0) {
+      const opened = FENCE_OPEN.exec(line);
+      if (opened) {
+        const marker = opened[1]!;
+        // Backtick info strings cannot contain backticks in CommonMark.
+        if (marker[0] !== "`" || !line.slice(opened[0].length).includes("`")) {
+          fenceChar = marker[0]!;
+          fenceLength = marker.length;
+        }
+      }
+    } else {
+      const trimmed = line.replace(/^[ ]{0,3}/, "").trimEnd();
+      if (
+        trimmed.length >= fenceLength &&
+        trimmed[0] === fenceChar &&
+        trimmed.replaceAll(fenceChar, "").length === 0
+      ) {
+        fenceChar = "";
+        fenceLength = 0;
+      }
+    }
+    if (newline === -1 || lineEnd >= limit) break;
+    lineStart = lineEnd + 1;
+  }
+  return fenceLength > 0;
 }
 
 /**
@@ -1036,22 +1087,43 @@ export interface ThreadSearchSubject {
   /** Latest user activity, in epoch ms. */
   readonly activityAt: number | null;
   readonly opens?: ThreadOpenStats | null;
+  /** True for agent/system-created threads the user never opened or wrote in. */
+  readonly untouchedAutomated?: boolean;
+  /** Active and pinned threads break ties ahead of settled ones. */
+  readonly settled?: boolean;
+  readonly pinned?: boolean;
+  /** Gentle tie-break affinity for the active environment (1) or project+environment (2). */
+  readonly contextAffinity?: number;
 }
 
 // Use reorders matches of about the same quality but never turns a mid-word
 // hit on a busy thread into a better result than a whole word on a quiet one.
 const USE_BOOST_LIMIT = 2.5;
+const UNTOUCHED_AUTOMATED_BOOST = 0.65;
+const PINNED_BOOST = 0.15;
+const SETTLED_PENALTY = 0.15;
+const CONTEXT_AFFINITY_STEP = 0.08;
 
 /**
  * How much use lifts a thread: 1 for a stale, never-opened thread, about 2 for
- * one active today, and up to 2.5 for threads opened often.
+ * one active today, and up to 2.5 for threads opened often. Untouched agent or
+ * scheduled threads stay below human-engaged threads.
  */
 function threadUsageBoost(thread: ThreadSearchSubject, now: number): number {
+  if (thread.untouchedAutomated === true) {
+    return UNTOUCHED_AUTOMATED_BOOST;
+  }
   const recency = thread.activityAt === null ? 0 : decay(now - thread.activityAt);
   const opens = thread.opens
     ? thread.opens.score * decay(now - (thread.opens.scoredAt ?? thread.opens.openedAt))
     : 0;
-  return Math.min(USE_BOOST_LIMIT, 1 + recency + 0.5 * Math.log2(1 + opens));
+  const lifecycle =
+    (thread.pinned === true ? PINNED_BOOST : 0) - (thread.settled === true ? SETTLED_PENALTY : 0);
+  const affinity = Math.max(0, Math.min(2, thread.contextAffinity ?? 0)) * CONTEXT_AFFINITY_STEP;
+  return Math.max(
+    0.5,
+    Math.min(USE_BOOST_LIMIT, 1 + recency + 0.5 * Math.log2(1 + opens) + lifecycle + affinity),
+  );
 }
 
 const REFERENCE_PREFIX_MIN = 8;
@@ -1333,9 +1405,12 @@ function messageMatchWeight(hits: number): number {
   return 1 + Math.log2(1 + hits);
 }
 
+const USER_MESSAGE_SOURCE_BOOST = 1.35;
+
 /** `withoutTitleMatches` reserves message rows for threads the palette has not already listed. */
 export function rankMessageMatches<
   T extends {
+    readonly source?: "user" | "assistant";
     readonly quality?: number;
     readonly hits?: number;
     readonly messageCreatedAt?: string | null;
@@ -1359,13 +1434,14 @@ export function rankMessageMatches<
       }
       // Older servers send no quality; their matches count as words.
       const quality = match.quality ?? 1;
+      const sourceBoost = match.source === "user" ? USER_MESSAGE_SOURCE_BOOST : 1;
       return [
         {
           match,
           quality,
           pickedAt:
             options?.picks === false ? 0 : (activePick(subject, normalizedQuery, now)?.at ?? 0),
-          score: messageMatchWeight(match.hits ?? 1) * threadUsageBoost(subject, now),
+          score: messageMatchWeight(match.hits ?? 1) * threadUsageBoost(subject, now) * sourceBoost,
         },
       ];
     })
@@ -1524,4 +1600,200 @@ export function scoreSearchTerms(
       ranges: match.primaryRanges,
     }
   );
+}
+
+/**
+ * Searchable suffix of a workspace path: strips home-directory prefixes like
+ * `/Users/name`, `/home/name`, or `C:\Users\name` and keeps at most the last
+ * two segments so usernames and root folders do not match every project.
+ */
+export function projectSearchPathTerm(workspaceRoot: string): string {
+  const normalized = workspaceRoot.replaceAll("\\", "/").replace(/\/+$/, "");
+  const withoutDrive = normalized.replace(/^[A-Za-z]:/, "");
+  const segments = withoutDrive.split("/").filter((segment) => segment.length > 0);
+  if (segments.length === 0) return "";
+  const first = segments[0]?.toLowerCase();
+  const stripped =
+    (first === "users" || first === "home") && segments.length >= 3
+      ? segments.slice(2)
+      : first === "root" && segments.length >= 2
+        ? segments.slice(1)
+        : segments;
+  return stripped.slice(-2).join("/");
+}
+
+const GENERIC_ENVIRONMENT_TOKENS = new Set(["local", "remote"]);
+const SCOPED_ENV_TOKEN_MIN_LENGTH = 3;
+const SCOPED_PROJECT_TITLE_MIN_LENGTH = 4;
+
+export interface ScopedMessageQueryResult {
+  readonly query: string;
+  readonly environmentIds: ReadonlyArray<string>;
+  readonly projectIdsByEnvironment?: Readonly<Record<string, ReadonlyArray<string>>>;
+}
+
+/**
+ * Narrows a multi-environment message search when the query names an environment
+ * or project alongside search terms (e.g. `beebox compaction` or `t3code redis`),
+ * and restricts environments to those present in `projectIdsByEnvironment`.
+ */
+export function resolveScopedMessageQuery(input: {
+  readonly query: string;
+  readonly environmentIds: ReadonlyArray<string>;
+  readonly environmentLabels?: Readonly<Record<string, string>>;
+  readonly projectIdsByEnvironment?: Readonly<Record<string, ReadonlyArray<string>>>;
+  readonly projectsByEnvironment?: Readonly<
+    Record<string, ReadonlyArray<{ readonly id: string; readonly title: string }>>
+  >;
+}): ScopedMessageQueryResult {
+  let environmentIds =
+    input.projectIdsByEnvironment === undefined
+      ? [...input.environmentIds]
+      : input.environmentIds.filter(
+          (environmentId) => (input.projectIdsByEnvironment?.[environmentId]?.length ?? 0) > 0,
+        );
+  let projectIdsByEnvironment = input.projectIdsByEnvironment;
+
+  if (isExactQuery(input.query) || environmentIds.length === 0) {
+    return {
+      query: input.query,
+      environmentIds,
+      ...(projectIdsByEnvironment === undefined ? {} : { projectIdsByEnvironment }),
+    };
+  }
+
+  const rawTokens = input.query
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token.length > 0);
+  if (rawTokens.length < 2) {
+    return {
+      query: input.query,
+      environmentIds,
+      ...(projectIdsByEnvironment === undefined ? {} : { projectIdsByEnvironment }),
+    };
+  }
+
+  let remaining = rawTokens;
+
+  // Match leading or trailing environment label (full label first, then whole label word).
+  if (environmentIds.length > 1 && input.environmentLabels !== undefined) {
+    const labeled = environmentIds.flatMap((environmentId) => {
+      const label = input.environmentLabels?.[environmentId];
+      const folded = label ? foldWords(label) : "";
+      if (folded.length === 0) return [];
+      const words = new Set(folded.split(" "));
+      return [{ environmentId, folded, words }];
+    });
+    const maxSpan = Math.min(3, remaining.length - 1);
+    let matchedEnv:
+      | { readonly envIds: ReadonlyArray<string>; readonly rest: ReadonlyArray<string> }
+      | undefined;
+    for (let span = maxSpan; span >= 1 && matchedEnv === undefined; span--) {
+      const edges = [
+        { candidate: remaining.slice(0, span), rest: remaining.slice(span) },
+        { candidate: remaining.slice(-span), rest: remaining.slice(0, -span) },
+      ];
+      for (const { candidate, rest } of edges) {
+        const folded = foldWords(candidate.join(" "));
+        if (
+          folded.length < SCOPED_ENV_TOKEN_MIN_LENGTH ||
+          GENERIC_ENVIRONMENT_TOKENS.has(folded) ||
+          messageSearchTokens(rest.join(" ")).long.length === 0
+        ) {
+          continue;
+        }
+        const envIds = labeled
+          .filter((entry) =>
+            span > 1 ? entry.folded === folded : entry.folded === folded || entry.words.has(folded),
+          )
+          .map((entry) => entry.environmentId);
+        if (envIds.length > 0 && envIds.length < environmentIds.length) {
+          matchedEnv = { envIds, rest };
+          break;
+        }
+      }
+    }
+    if (matchedEnv !== undefined) {
+      environmentIds = [...matchedEnv.envIds];
+      remaining = [...matchedEnv.rest];
+      if (projectIdsByEnvironment !== undefined) {
+        const allowed = new Set(environmentIds);
+        projectIdsByEnvironment = Object.fromEntries(
+          Object.entries(projectIdsByEnvironment).filter(([envId]) => allowed.has(envId)),
+        );
+      }
+    }
+  }
+
+  // Match leading or trailing exact project title (>= 4 chars) when it narrows the project set.
+  if (remaining.length >= 2 && input.projectsByEnvironment !== undefined) {
+    const eligibleProjects: Array<{
+      readonly environmentId: string;
+      readonly id: string;
+      readonly foldedTitle: string;
+    }> = [];
+    for (const environmentId of environmentIds) {
+      const allowedIds =
+        projectIdsByEnvironment === undefined
+          ? null
+          : new Set(projectIdsByEnvironment[environmentId] ?? []);
+      for (const project of input.projectsByEnvironment[environmentId] ?? []) {
+        if (allowedIds !== null && !allowedIds.has(project.id)) continue;
+        const foldedTitle = foldWords(project.title);
+        if (foldedTitle.length > 0) {
+          eligibleProjects.push({ environmentId, id: project.id, foldedTitle });
+        }
+      }
+    }
+    if (eligibleProjects.length > 1) {
+      const maxSpan = Math.min(3, remaining.length - 1);
+      let matchedProject:
+        | {
+            readonly byEnv: Record<string, string[]>;
+            readonly envIds: string[];
+            readonly rest: ReadonlyArray<string>;
+          }
+        | undefined;
+      for (let span = maxSpan; span >= 1 && matchedProject === undefined; span--) {
+        const edges = [
+          { candidate: remaining.slice(0, span), rest: remaining.slice(span) },
+          { candidate: remaining.slice(-span), rest: remaining.slice(0, -span) },
+        ];
+        for (const { candidate, rest } of edges) {
+          const folded = foldWords(candidate.join(" "));
+          if (
+            folded.length < SCOPED_PROJECT_TITLE_MIN_LENGTH ||
+            messageSearchTokens(rest.join(" ")).long.length === 0
+          ) {
+            continue;
+          }
+          const hits = eligibleProjects.filter((project) => project.foldedTitle === folded);
+          if (hits.length > 0 && hits.length < eligibleProjects.length) {
+            const byEnv: Record<string, string[]> = {};
+            for (const hit of hits) {
+              (byEnv[hit.environmentId] ??= []).push(hit.id);
+            }
+            matchedProject = {
+              byEnv,
+              envIds: environmentIds.filter((envId) => (byEnv[envId]?.length ?? 0) > 0),
+              rest,
+            };
+            break;
+          }
+        }
+      }
+      if (matchedProject !== undefined) {
+        environmentIds = matchedProject.envIds;
+        projectIdsByEnvironment = matchedProject.byEnv;
+        remaining = [...matchedProject.rest];
+      }
+    }
+  }
+
+  return {
+    query: remaining.join(" "),
+    environmentIds,
+    ...(projectIdsByEnvironment === undefined ? {} : { projectIdsByEnvironment }),
+  };
 }

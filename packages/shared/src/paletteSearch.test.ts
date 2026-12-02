@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  dampCodeBlockQuality,
   findSearchTokenRanges,
   foldSearchQuery,
+  isOffsetInFencedCodeBlock,
   pickedQuery,
+  projectSearchPathTerm,
   rankMessageMatches,
   rankSearchGroups,
   rankSearchItems,
   recordThreadOpen,
+  resolveScopedMessageQuery,
   messageMatcher,
   scoreSearchTerms,
   scoreThreadSearch,
@@ -632,6 +636,139 @@ describe("rankMessageMatches", () => {
         (match) => match.key,
       ),
     ).toEqual(["quiet", "busy"]);
+  });
+
+  it("ranks user-authored message matches ahead of verbose assistant mentions", () => {
+    const subjects = new Map([
+      ["user-asked", thread("Search notes", { activityAt: NOW - DAY })],
+      ["agent-chatty", thread("Codebase tour", { activityAt: NOW - DAY })],
+    ]);
+    const matches = [
+      { key: "agent-chatty", source: "assistant" as const, quality: 1, hits: 2 },
+      { key: "user-asked", source: "user" as const, quality: 1, hits: 1 },
+    ];
+    expect(
+      rankMessageMatches(matches, (match) => subjects.get(match.key), "search", NOW).map(
+        (match) => match.key,
+      ),
+    ).toEqual(["user-asked", "agent-chatty"]);
+  });
+});
+
+describe("lifecycle, automated-thread demotion, and multi-env scope helpers", () => {
+  it("demotes untouched automated threads and breaks equal ties by active, pinned, and affinity", () => {
+    expect(
+      rankTitles("triage", [
+        thread("Daily triage run", { activityAt: NOW, untouchedAutomated: true }),
+        thread("Triage older settled", { activityAt: NOW - 2 * DAY, settled: true }),
+        thread("Triage active other env", { activityAt: NOW - 2 * DAY }),
+        thread("Triage active current env", { activityAt: NOW - 2 * DAY, contextAffinity: 1 }),
+        thread("Triage pinned", { activityAt: NOW - 2 * DAY, pinned: true }),
+      ]),
+    ).toEqual([
+      "Triage pinned",
+      "Triage active current env",
+      "Triage active other env",
+      "Triage older settled",
+      "Daily triage run",
+    ]);
+  });
+
+  it("detects fenced code blocks and damps long dump quality without dropping below prefix tier", () => {
+    const text = "Prose mentions search.\n```ts\nconst search = true;\n```\nAfter search.";
+    expect(isOffsetInFencedCodeBlock(text, text.indexOf("search"))).toBe(false);
+    expect(isOffsetInFencedCodeBlock(text, text.indexOf("const search"))).toBe(true);
+    expect(isOffsetInFencedCodeBlock(text, text.indexOf("After search"))).toBe(false);
+    expect(dampCodeBlockQuality(1)).toBe(0.95);
+    expect(dampCodeBlockQuality(0.8)).toBe(0.8);
+  });
+
+  it("trims home directory prefixes from project search paths", () => {
+    expect(projectSearchPathTerm("/Users/theo/code/t3code")).toBe("code/t3code");
+    expect(projectSearchPathTerm("/home/theo/t3code")).toBe("t3code");
+    expect(projectSearchPathTerm("C:\\Users\\theo\\dev\\app\\")).toBe("dev/app");
+    expect(projectSearchPathTerm("/work/acme")).toBe("work/acme");
+  });
+
+  it("narrows multi-environment message queries by environment and project tokens", () => {
+    const environmentIds = ["local", "beebox", "mac-studio"];
+    const environmentLabels = { local: "Local", beebox: "BeeBox", "mac-studio": "Mac Studio" };
+    const projectsByEnvironment = {
+      local: [
+        { id: "p-local-t3", title: "t3code" },
+        { id: "p-local-api", title: "api" },
+      ],
+      beebox: [
+        { id: "p-bee-t3", title: "t3code" },
+        { id: "p-bee-other", title: "lakebed" },
+      ],
+      "mac-studio": [{ id: "p-mac-other", title: "lakebed" }],
+    };
+    expect(
+      resolveScopedMessageQuery({
+        query: "beebox compaction",
+        environmentIds,
+        environmentLabels,
+        projectsByEnvironment,
+      }),
+    ).toEqual({ query: "compaction", environmentIds: ["beebox"] });
+    expect(
+      resolveScopedMessageQuery({
+        query: "mac studio compaction",
+        environmentIds,
+        environmentLabels,
+        projectsByEnvironment,
+      }),
+    ).toEqual({ query: "compaction", environmentIds: ["mac-studio"] });
+    expect(
+      resolveScopedMessageQuery({
+        query: "beebox t3code compaction",
+        environmentIds,
+        environmentLabels,
+        projectsByEnvironment,
+      }),
+    ).toEqual({
+      query: "compaction",
+      environmentIds: ["beebox"],
+      projectIdsByEnvironment: { beebox: ["p-bee-t3"] },
+    });
+    expect(
+      resolveScopedMessageQuery({
+        query: "t3code compaction",
+        environmentIds,
+        environmentLabels,
+        projectsByEnvironment,
+      }),
+    ).toEqual({
+      query: "compaction",
+      environmentIds: ["local", "beebox"],
+      projectIdsByEnvironment: { local: ["p-local-t3"], beebox: ["p-bee-t3"] },
+    });
+    // Generic labels, short project names, and quoted phrases stay literal.
+    expect(
+      resolveScopedMessageQuery({
+        query: "local storage",
+        environmentIds,
+        environmentLabels,
+        projectsByEnvironment,
+      }),
+    ).toEqual({ query: "local storage", environmentIds });
+    expect(
+      resolveScopedMessageQuery({
+        query: "api timeout",
+        environmentIds,
+        environmentLabels,
+        projectsByEnvironment,
+      }),
+    ).toEqual({ query: "api timeout", environmentIds });
+    expect(
+      resolveScopedMessageQuery({
+        query: '"beebox compaction"',
+        environmentIds,
+        environmentLabels,
+        projectsByEnvironment,
+      }),
+    ).toEqual({ query: '"beebox compaction"', environmentIds });
   });
 });
 

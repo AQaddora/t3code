@@ -1,11 +1,17 @@
 import {
+  isDelegatedAppThread,
   isListedThreadLineage,
   type EnvironmentId,
   type EnvironmentMachineKind,
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
-import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@t3tools/shared/paletteSearch";
+import {
+  foldSearchQuery,
+  projectSearchPathTerm,
+  rankSearchItems,
+  scoreThreadSearch,
+} from "@t3tools/shared/paletteSearch";
 
 import type { EnvironmentProject, EnvironmentThreadShell } from "./state/models.ts";
 import { threadSearchSubject, type ThreadSearchShell } from "./state/threadSearch.ts";
@@ -33,7 +39,7 @@ export function matchComposerProjectItems(input: {
         !project.archivedAt &&
         !project.isScratch &&
         (foldSearchQuery(project.title).includes(query) ||
-          foldSearchQuery(project.workspaceRoot).includes(query)),
+          foldSearchQuery(projectSearchPathTerm(project.workspaceRoot)).includes(query)),
     )
     .slice(0, 5)
     .map((project) => ({
@@ -46,7 +52,8 @@ export function matchComposerProjectItems(input: {
 }
 
 export type ComposerThreadCandidate = ThreadSearchShell &
-  Pick<EnvironmentThreadShell, "archivedAt" | "lineage">;
+  Pick<EnvironmentThreadShell, "archivedAt" | "lineage"> &
+  Partial<Pick<EnvironmentThreadShell, "delegatedFrom" | "handoff">>;
 
 export interface ComposerThreadItem {
   readonly id: string;
@@ -89,13 +96,23 @@ export function matchComposerThreadItems(
         input.linkedEnvironments.has(shell.environmentId)) &&
       !(shell.environmentId === input.environmentId && shell.id === input.excludeThreadId) &&
       shell.archivedAt === null &&
+      shell.handoff?.state !== "departed" &&
+      !isDelegatedAppThread({
+        lineage: shell.lineage,
+        ...(shell.delegatedFrom == null ? {} : { delegatedFrom: shell.delegatedFrom }),
+      }) &&
       (isListedThreadLineage(shell.lineage) || isOwnSideChat(shell)),
   );
   return rankSearchItems(candidates, (shell, options) =>
-    scoreThreadSearch(query, threadSearchSubject(shell, null), input.now, {
-      ...options,
-      picks: false,
-    }),
+    scoreThreadSearch(
+      query,
+      threadSearchSubject(shell, null, undefined, { activeEnvironmentId: input.environmentId }),
+      input.now,
+      {
+        ...options,
+        picks: false,
+      },
+    ),
   )
     .slice(0, COMPOSER_THREAD_RESULT_LIMIT)
     .map(({ item: shell }) => {

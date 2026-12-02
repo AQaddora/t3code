@@ -413,6 +413,22 @@ describe("searchSidebarThreads", () => {
       },
     );
   });
+
+  it("matches project titles and environment labels when provided", () => {
+    const remoteEnv = EnvironmentId.make("environment-beebox");
+    const multiEnvThreads = [
+      { ...searchThread("thread-local", "Fix auth", "2026-10-20T00:00:00.000Z") },
+      {
+        ...searchThread("thread-remote", "Fix auth", "2026-10-20T00:00:00.000Z"),
+        environmentId: remoteEnv,
+      },
+    ];
+    const result = searchSidebarThreads(multiEnvThreads, "beebox auth", new Set(), now, {
+      projectTitleOf: () => "t3code",
+      environmentLabelOf: (thread) => (thread.environmentId === remoteEnv ? "BeeBox" : "MacBook"),
+    });
+    expect(result.titleMatches.map((thread) => thread.id)).toEqual(["thread-remote"]);
+  });
 });
 
 describe("resolveWorkingStartedAt", () => {

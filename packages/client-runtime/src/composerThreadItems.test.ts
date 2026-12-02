@@ -61,7 +61,7 @@ function shell(
   };
 }
 
-it("ranks thread mentions like the palette and leaves out subagent threads", () => {
+it("ranks thread mentions like the palette and leaves out subagent, remote-delegate, and departed threads", () => {
   const items = matchComposerThreadItems({
     shells: [
       shell("newer-mid-word", "Remodel the settings page", {
@@ -75,6 +75,22 @@ it("ranks thread mentions like the palette and leaves out subagent threads", () 
           relationshipToParent: "subagent",
         },
       }),
+      shell("remote-delegate", "Model task", {
+        delegatedFrom: {
+          environmentId: EnvironmentId.make("env-parent"),
+          threadId: ThreadId.make("parent"),
+          title: "Model task",
+        },
+      }),
+      shell("departed", "Model handoff", {
+        handoff: {
+          handoffId: "h-1",
+          state: "departed",
+          environmentId: EnvironmentId.make("env-dest"),
+          label: "Dest",
+          threadId: ThreadId.make("dest"),
+        },
+      }),
       shell("other-environment", "Model docs", { environmentId: EnvironmentId.make("env-other") }),
     ],
     environmentId,
@@ -84,6 +100,19 @@ it("ranks thread mentions like the palette and leaves out subagent threads", () 
     now: Date.parse("2026-10-23T00:00:00.000Z"),
   });
   expect(items.map((item) => item.thread.threadId)).toEqual(["word", "newer-mid-word"]);
+});
+
+it("does not match composer projects on home-directory path prefixes", () => {
+  const projects: ComposerProjectCandidate[] = [
+    {
+      id: ProjectId.make("app"),
+      environmentId,
+      title: "App",
+      workspaceRoot: "/Users/theo/code/app",
+    },
+  ];
+  expect(matchComposerProjectItems({ projects, environmentId, query: "theo" })).toEqual([]);
+  expect(matchComposerProjectItems({ projects, environmentId, query: "code" })).toHaveLength(1);
 });
 
 it("offers the composer thread's own used side chats, but not other threads' side chats", () => {

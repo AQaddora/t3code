@@ -396,8 +396,8 @@ export function createOlderSettledThreadAtoms<R, ER, E>(
   );
   const searchReadAtom = createEnvironmentQueryAtomFamily(runtime, {
     label: "environment-data:orchestration:older-settled-search",
-    staleTimeMs: 0,
-    idleTtlMs: 0,
+    staleTimeMs: 20_000,
+    idleTtlMs: 30_000,
     execute: Effect.fn("OlderSettledThreads.search")(function* (input: {
       readonly generation: number;
       readonly search: OrchestrationV2SearchThreadsInput;

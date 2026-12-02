@@ -19,8 +19,10 @@ import {
   resolveThreadProviderStack,
 } from "@t3tools/client-runtime/state/models";
 import {
+  filterSearchableThreads,
   threadSearchMatchKey,
   threadSearchSubject,
+  type ThreadSearchContext,
 } from "@t3tools/client-runtime/state/thread-search";
 import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@t3tools/shared/paletteSearch";
 import {
@@ -769,6 +771,9 @@ export function buildThreadListV2Items(input: {
   }> | null;
   readonly searchQuery: string;
   readonly matchedThreadKeys?: ReadonlySet<string>;
+  readonly projectTitleByKey?: ReadonlyMap<string, string>;
+  readonly environmentLabelById?: ReadonlyMap<EnvironmentId, string>;
+  readonly searchContext?: ThreadSearchContext;
   readonly settlementEnvironmentIds?: ReadonlySet<EnvironmentId>;
   readonly snoozeEnvironmentIds?: ReadonlySet<EnvironmentId>;
   readonly settledLimit?: number;
@@ -819,22 +824,34 @@ export function buildThreadListV2Items(input: {
       (input.environmentId === null || thread.environmentId === input.environmentId) &&
       (projectKeys === null || projectKeys.has(`${thread.environmentId}:${thread.projectId}`)),
   );
+  const searchCandidates =
+    query.length > 0 ? filterSearchableThreads(listedThreads) : listedThreads;
   // The same matches as the command palette, typo fallback included. Only
-  // listed threads are ranked: a hidden exact match must not turn typos off.
+  // searchable threads are ranked: a hidden exact match must not turn typos off.
   const rankedMatches =
     query.length > 0
-      ? rankSearchItems(listedThreads, (thread, options) =>
-          scoreThreadSearch(query, threadSearchSubject(thread, null), nowMs, {
-            ...options,
-            picks: false,
-          }),
+      ? rankSearchItems(searchCandidates, (thread, options) =>
+          scoreThreadSearch(
+            query,
+            threadSearchSubject(
+              thread,
+              input.projectTitleByKey?.get(`${thread.environmentId}:${thread.projectId}`) ?? null,
+              input.environmentLabelById?.get(thread.environmentId) ?? null,
+              input.searchContext,
+            ),
+            nowMs,
+            {
+              ...options,
+              picks: false,
+            },
+          ),
         ).map(({ item }) => item)
       : null;
   const matchingThreads = rankedMatches === null ? null : new Set(rankedMatches);
   // Threads listed only because their messages match; only their rows show
   // the message and open at it.
   const contentOnlyThreadKeys = new Set<string>();
-  for (const thread of listedThreads) {
+  for (const thread of searchCandidates) {
     if (matchingThreads !== null && !matchingThreads.has(thread)) {
       const key = threadSearchMatchKey({
         environmentId: thread.environmentId,

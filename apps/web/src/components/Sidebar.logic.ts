@@ -19,6 +19,7 @@ import { defaultAnimateLayoutChanges, type AnimateLayoutChanges } from "@dnd-kit
 import {
   threadSearchMatchKey,
   threadSearchSubject,
+  type ThreadSearchContext,
   type ThreadSearchShell,
 } from "@t3tools/client-runtime/state/thread-search";
 import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@t3tools/shared/paletteSearch";
@@ -1159,10 +1160,16 @@ export { sortPinnedThreadsByOrderKey as sortPinnedThreadsForSidebar } from "@t3t
 
 const EMPTY_CONTENT_MATCH_KEYS: ReadonlySet<string> = new Set<string>();
 
+export interface SidebarThreadSearchOptions<T> {
+  readonly projectTitleOf?: (thread: T) => string | null | undefined;
+  readonly environmentLabelOf?: (thread: T) => string | null | undefined;
+  readonly context?: ThreadSearchContext;
+}
+
 /**
- * Sidebar search results: title, branch, and pull request matches ranked as
- * the command palette ranks them, then threads listed only because their
- * messages match, in `contentMatchKeys` order.
+ * Sidebar search results: title, branch, project, environment, and pull request
+ * matches ranked as the command palette ranks them, then threads listed only
+ * because their messages match, in `contentMatchKeys` order.
  */
 export function searchSidebarThreads<
   T extends ThreadSearchShell & {
@@ -1174,14 +1181,25 @@ export function searchSidebarThreads<
   query: string,
   contentMatchKeys: ReadonlySet<string> = EMPTY_CONTENT_MATCH_KEYS,
   now = Date.now(),
+  searchOptions?: SidebarThreadSearchOptions<T>,
 ): { readonly titleMatches: T[]; readonly contentMatches: T[] } {
   const normalizedQuery = foldSearchQuery(query);
   if (normalizedQuery.length === 0) return { titleMatches: [], contentMatches: [] };
   const titleMatches = rankSearchItems(threads, (thread, options) =>
-    scoreThreadSearch(normalizedQuery, threadSearchSubject(thread, null), now, {
-      ...options,
-      picks: false,
-    }),
+    scoreThreadSearch(
+      normalizedQuery,
+      threadSearchSubject(
+        thread,
+        searchOptions?.projectTitleOf?.(thread) ?? null,
+        searchOptions?.environmentLabelOf?.(thread),
+        searchOptions?.context,
+      ),
+      now,
+      {
+        ...options,
+        picks: false,
+      },
+    ),
   ).map(({ item }) => item);
   const listed = new Set(titleMatches);
   // In the order the server ranked their messages, as the palette lists them.

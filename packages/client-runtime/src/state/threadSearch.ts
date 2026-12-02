@@ -1,5 +1,7 @@
 import {
   EnvironmentId,
+  isDelegatedAppThread,
+  isListedThreadLineage,
   OrchestrationSearchThreadsInput,
   ProjectId,
   type OrchestrationThreadSearchMatch,
@@ -13,6 +15,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import {
   foldSearchQuery,
   messageSearchTokens,
+  resolveScopedMessageQuery,
   THREAD_OPEN_DEDUPE_MS,
   type ThreadSearchSubject,
 } from "@t3tools/shared/paletteSearch";
@@ -80,16 +83,104 @@ export interface ThreadSearchResultsState {
 }
 
 /**
+ * Filters a thread list to top-level searchable conversations: excludes archived
+ * threads, subagents, remote delegates (`delegatedFrom`), side chats, workflow
+ * steps, and departed handoff copies.
+ */
+export function filterSearchableThreads<
+  T extends Pick<EnvironmentThreadShell, "archivedAt" | "lineage"> & {
+    readonly delegatedFrom?: EnvironmentThreadShell["delegatedFrom"] | undefined;
+    readonly handoff?: EnvironmentThreadShell["handoff"] | undefined;
+  },
+>(threads: ReadonlyArray<T>): T[] {
+  return threads.filter(
+    (thread) =>
+      thread.archivedAt === null &&
+      thread.handoff?.state !== "departed" &&
+      isListedThreadLineage(thread.lineage) &&
+      !isDelegatedAppThread({
+        lineage: thread.lineage,
+        ...(thread.delegatedFrom == null ? {} : { delegatedFrom: thread.delegatedFrom }),
+      }),
+  );
+}
+
+/**
  * The caller's project scope, which limits message hits on every environment, and how a search
  * reaches environments whose shells omit older settled threads (others ignore it): its names for
  * environments, which its own ranking matches, and whether to skip message search.
  */
 export const ThreadSearchScope = Schema.Struct({
   projectIds: Schema.optionalKey(Schema.Array(ProjectId)),
+  /** Per-environment project filter; environments absent from this map are skipped. */
+  projectIdsByEnvironment: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.Array(ProjectId)),
+  ),
   environmentLabels: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
+  /** Project titles per environment so `<project> <term>` queries narrow message search. */
+  projectsByEnvironment: Schema.optionalKey(
+    Schema.Record(
+      Schema.String,
+      Schema.Array(Schema.Struct({ id: ProjectId, title: Schema.String })),
+    ),
+  ),
   titlesOnly: Schema.optionalKey(Schema.Boolean),
+  limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 }))),
 });
 export type ThreadSearchScope = typeof ThreadSearchScope.Type;
+
+export function groupProjectIdsByEnvironment(
+  refs: ReadonlyArray<{ readonly environmentId: EnvironmentId; readonly projectId: ProjectId }>,
+): Readonly<Record<string, ReadonlyArray<ProjectId>>> {
+  const grouped = new Map<string, ProjectId[]>();
+  for (const ref of refs) {
+    let existing = grouped.get(ref.environmentId);
+    if (existing === undefined) {
+      existing = [];
+      grouped.set(ref.environmentId, existing);
+    }
+    if (!existing.includes(ref.projectId)) existing.push(ref.projectId);
+  }
+  const sortedEntries = [...grouped.entries()].sort(([left], [right]) => left.localeCompare(right));
+  const result: Record<string, ProjectId[]> = {};
+  for (const [environmentId, ids] of sortedEntries) {
+    ids.sort((left, right) => left.localeCompare(right));
+    result[environmentId] = ids;
+  }
+  return result;
+}
+
+export function buildProjectsByEnvironmentForSearch(
+  projects: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly id: ProjectId;
+    readonly title: string;
+    readonly archivedAt?: string | null | undefined;
+    readonly isScratch?: boolean | undefined;
+  }>,
+  environmentIds: ReadonlyArray<EnvironmentId>,
+): Readonly<Record<string, ReadonlyArray<{ readonly id: ProjectId; readonly title: string }>>> {
+  const allowed = new Set<string>(environmentIds);
+  const grouped = new Map<string, Array<{ readonly id: ProjectId; readonly title: string }>>();
+  for (const project of projects) {
+    if (!allowed.has(project.environmentId) || project.archivedAt != null || project.isScratch) {
+      continue;
+    }
+    let list = grouped.get(project.environmentId);
+    if (list === undefined) {
+      list = [];
+      grouped.set(project.environmentId, list);
+    }
+    list.push({ id: project.id, title: project.title });
+  }
+  const sortedEntries = [...grouped.entries()].sort(([left], [right]) => left.localeCompare(right));
+  const result: Record<string, Array<{ readonly id: ProjectId; readonly title: string }>> = {};
+  for (const [environmentId, list] of sortedEntries) {
+    list.sort((left, right) => left.id.localeCompare(right.id));
+    result[environmentId] = list;
+  }
+  return result;
+}
 
 const ThreadSearchKey = Schema.fromJsonString(
   Schema.Union([
@@ -144,7 +235,21 @@ export function createThreadSearchResultsAtomFamily<E>(options: {
         return { matches: [], isLoading: false, failed: false, rows: EMPTY_SEARCH_ROWS };
       }
 
-      const [environmentIds, query, scope = {}] = parsedKey.value;
+      const [environmentIds, rawQuery, scope = {}] = parsedKey.value;
+      const scoped = resolveScopedMessageQuery({
+        query: rawQuery,
+        environmentIds,
+        ...(scope.environmentLabels === undefined
+          ? {}
+          : { environmentLabels: scope.environmentLabels }),
+        ...(scope.projectIdsByEnvironment === undefined
+          ? {}
+          : { projectIdsByEnvironment: scope.projectIdsByEnvironment }),
+        ...(scope.projectsByEnvironment === undefined
+          ? {}
+          : { projectsByEnvironment: scope.projectsByEnvironment }),
+      });
+      const query = scoped.query.length >= 2 ? scoped.query : rawQuery;
       // The server needs a word of three or more letters to match messages.
       const searchMessages =
         scope.titlesOnly !== true && messageSearchTokens(query).long.length > 0;
@@ -154,16 +259,26 @@ export function createThreadSearchResultsAtomFamily<E>(options: {
       let asked = 0;
       let failures = 0;
 
-      for (const environmentId of environmentIds) {
+      for (const environmentId of scoped.environmentIds as ReadonlyArray<EnvironmentId>) {
         const before = options.olderSettledBefore
           ? get(options.olderSettledBefore(environmentId))
           : null;
         if (!searchMessages && before === null) continue;
         const label = scope.environmentLabels?.[environmentId];
+        const envProjectIds =
+          scoped.projectIdsByEnvironment !== undefined
+            ? (scoped.projectIdsByEnvironment[environmentId] as
+                | ReadonlyArray<ProjectId>
+                | undefined)
+            : scope.projectIds;
+        if (scoped.projectIdsByEnvironment !== undefined && (envProjectIds?.length ?? 0) === 0) {
+          continue;
+        }
         const result = get(
           options.getSearchAtom(environmentId, {
             query,
-            ...(scope.projectIds === undefined ? {} : { projectIds: scope.projectIds }),
+            ...(scope.limit === undefined ? {} : { limit: scope.limit }),
+            ...(envProjectIds === undefined ? {} : { projectIds: envProjectIds }),
             ...(before === null
               ? {}
               : {
@@ -229,7 +344,22 @@ export type ThreadSearchShell = Pick<
   | "latestUserAuthoredMessageAt"
   | "opens"
 > &
-  Partial<Pick<EnvironmentThreadShell, "pullRequests" | "linkedPullRequest" | "branchPullRequest">>;
+  Partial<
+    Pick<
+      EnvironmentThreadShell,
+      | "projectId"
+      | "settledOverride"
+      | "pinnedAt"
+      | "pullRequests"
+      | "linkedPullRequest"
+      | "branchPullRequest"
+    >
+  >;
+
+export interface ThreadSearchContext {
+  readonly activeEnvironmentId?: EnvironmentId | null;
+  readonly activeProjectId?: ProjectId | null;
+}
 
 /**
  * What the web and mobile palettes rank a thread shell by. Pass the
@@ -239,21 +369,34 @@ export function threadSearchSubject(
   thread: ThreadSearchShell,
   projectTitle: string | null | undefined,
   environmentLabel?: string | null,
+  context?: ThreadSearchContext,
 ): ThreadSearchSubject {
+  const activeEnvironmentId = context?.activeEnvironmentId ?? null;
+  const activeProjectId = context?.activeProjectId ?? null;
   // A keystroke ranks the same shells again, so a subject is built once per shell.
   const cached = subjectCache.get(thread);
   if (
     cached !== undefined &&
     cached.projectTitle === projectTitle &&
     cached.environmentLabel === environmentLabel &&
+    cached.activeEnvironmentId === activeEnvironmentId &&
+    cached.activeProjectId === activeProjectId &&
     cached.opensVersion === localThreadOpensVersion
   ) {
     return cached.subject;
   }
-  const subject = buildThreadSearchSubject(thread, projectTitle, environmentLabel);
+  const subject = buildThreadSearchSubject(
+    thread,
+    projectTitle,
+    environmentLabel,
+    activeEnvironmentId,
+    activeProjectId,
+  );
   subjectCache.set(thread, {
     projectTitle,
     environmentLabel,
+    activeEnvironmentId,
+    activeProjectId,
     opensVersion: localThreadOpensVersion,
     subject,
   });
@@ -265,6 +408,8 @@ const subjectCache = new WeakMap<
   {
     readonly projectTitle: string | null | undefined;
     readonly environmentLabel: string | null | undefined;
+    readonly activeEnvironmentId: EnvironmentId | null;
+    readonly activeProjectId: ProjectId | null;
     readonly opensVersion: number;
     readonly subject: ThreadSearchSubject;
   }
@@ -274,9 +419,35 @@ function buildThreadSearchSubject(
   thread: ThreadSearchShell,
   projectTitle: string | null | undefined,
   environmentLabel: string | null | undefined,
+  activeEnvironmentId: EnvironmentId | null,
+  activeProjectId: ProjectId | null,
 ): ThreadSearchSubject {
   const activityAt = getThreadSortTimestamp(thread, "updated_at");
   const localOpenedAt = localThreadOpens.get(`${thread.environmentId}:${thread.id}`) ?? 0;
+  // This client's own latest open counts too: the server merged it, or has
+  // no record yet (an older server ignores opens).
+  const opens =
+    localOpenedAt > (thread.opens?.openedAt ?? 0)
+      ? {
+          score: 1,
+          picks: [],
+          ...thread.opens,
+          ...(thread.opens && thread.opens.scoredAt === undefined
+            ? { scoredAt: thread.opens.openedAt }
+            : {}),
+          openedAt: localOpenedAt,
+        }
+      : (thread.opens ?? null);
+  const untouchedAutomated =
+    thread.latestUserMessageAt !== null &&
+    thread.latestUserAuthoredMessageAt === null &&
+    opens === null;
+  const contextAffinity =
+    activeEnvironmentId !== null && thread.environmentId === activeEnvironmentId
+      ? activeProjectId !== null && thread.projectId === activeProjectId
+        ? 2
+        : 1
+      : 0;
   return {
     id: thread.id,
     title: thread.title,
@@ -285,20 +456,11 @@ function buildThreadSearchSubject(
     environmentLabel: environmentLabel ?? null,
     pullRequests: threadSearchPullRequests(thread),
     activityAt: Number.isFinite(activityAt) ? activityAt : null,
-    // This client's own latest open counts too: the server merged it, or has
-    // no record yet (an older server ignores opens).
-    opens:
-      localOpenedAt > (thread.opens?.openedAt ?? 0)
-        ? {
-            score: 1,
-            picks: [],
-            ...thread.opens,
-            ...(thread.opens && thread.opens.scoredAt === undefined
-              ? { scoredAt: thread.opens.openedAt }
-              : {}),
-            openedAt: localOpenedAt,
-          }
-        : (thread.opens ?? null),
+    opens,
+    ...(untouchedAutomated ? { untouchedAutomated: true } : {}),
+    ...(thread.settledOverride === "settled" ? { settled: true } : {}),
+    ...(thread.pinnedAt != null ? { pinned: true } : {}),
+    ...(contextAffinity > 0 ? { contextAffinity } : {}),
   };
 }
 
@@ -314,8 +476,15 @@ export interface ShownOrder {
 const LATE_ROOM = 3;
 
 /**
- * Keep shown rows in place so late results cannot move the pointer or keyboard target.
- * Allow up to LATE_ROOM extra rows so late best matches remain visible.
+ * How long multi-environment message results may freely re-rank after the first
+ * environment responds (until the user navigates/hovers into results).
+ */
+export const THREAD_SEARCH_SETTLE_MS = 250;
+
+/**
+ * Keep shown rows in place once `locked` (after user interaction or the settle
+ * window) so late results cannot move the pointer or keyboard target. While
+ * unlocked, re-rank freely so faster environments never lock out slower ones.
  * Reuse `previous` when unchanged to avoid a React state update.
  */
 export function nextShownOrder(
@@ -323,9 +492,19 @@ export function nextShownOrder(
   query: string,
   ranked: ReadonlyArray<string>,
   limit: number,
+  options?: { readonly locked?: boolean },
 ): ShownOrder {
-  if (previous?.query !== query) {
-    return { query, keys: ranked, shown: Math.min(limit, ranked.length) };
+  if (previous?.query !== query || options?.locked === false) {
+    const shown = Math.min(limit, ranked.length);
+    if (
+      previous?.query === query &&
+      shown === previous.shown &&
+      ranked.length === previous.keys.length &&
+      ranked.every((key, index) => key === previous.keys[index])
+    ) {
+      return previous;
+    }
+    return { query, keys: ranked, shown };
   }
   const listed = new Set(ranked);
   const kept = previous.keys.slice(0, previous.shown).filter((key) => listed.has(key));

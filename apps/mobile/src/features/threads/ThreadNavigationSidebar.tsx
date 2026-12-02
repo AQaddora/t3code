@@ -11,7 +11,12 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
-import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
+import {
+  buildProjectsByEnvironmentForSearch,
+  groupProjectIdsByEnvironment,
+  threadSearchMatchKey,
+} from "@t3tools/client-runtime/state/thread-search";
+import type { EnvironmentId } from "@t3tools/contracts";
 import type { OpenThread } from "../home/HostPressurePill";
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import { THREAD_LIST_ROW_LAYOUT } from "./threadListAnimations";
@@ -227,16 +232,49 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     [projectScopes],
   );
   const selectedProjectScope = resolveHomeProjectFilterScope(projectScopes, projects, options);
-  const threadSearch = useThreadSearch(
-    searchEnvironmentIds,
-    props.searchQuery,
-    selectedProjectScope === null
-      ? {}
-      : { projectIds: selectedProjectScope.projectRefs.map((ref) => ref.projectId) },
+  const searchEnvironmentLabelById = useMemo(() => {
+    if (Object.keys(savedConnectionsById).length <= 1) return undefined;
+    return new Map(
+      Object.entries(savedConnectionsById).map(
+        ([environmentId, connection]) =>
+          [environmentId as EnvironmentId, connection.environmentLabel] as const,
+      ),
+    );
+  }, [savedConnectionsById]);
+  const searchEnvironmentLabels = useMemo(() => {
+    if (searchEnvironmentLabelById === undefined) return undefined;
+    return Object.fromEntries(
+      searchEnvironmentIds.flatMap((environmentId) => {
+        const label = searchEnvironmentLabelById.get(environmentId);
+        return label === undefined ? [] : [[environmentId, label]];
+      }),
+    );
+  }, [searchEnvironmentIds, searchEnvironmentLabelById]);
+  const searchProjectsByEnvironment = useMemo(
+    () => buildProjectsByEnvironmentForSearch(projects, searchEnvironmentIds),
+    [projects, searchEnvironmentIds],
   );
+  const threadSearch = useThreadSearch(searchEnvironmentIds, props.searchQuery, {
+    ...(selectedProjectScope === null
+      ? {}
+      : {
+          projectIdsByEnvironment: groupProjectIdsByEnvironment(selectedProjectScope.projectRefs),
+        }),
+    ...(searchEnvironmentLabels === undefined
+      ? {}
+      : { environmentLabels: searchEnvironmentLabels }),
+    ...(Object.keys(searchProjectsByEnvironment).length === 0
+      ? {}
+      : { projectsByEnvironment: searchProjectsByEnvironment }),
+  });
   // This map reaches LegendList's extraData, which re-renders every row whenever it changes
   // identity; the hook keeps it stable.
-  const threadSearchMatchByKey = useThreadListSearchMatches(threads, threadSearch);
+  const threadSearchMatchByKey = useThreadListSearchMatches(threads, threadSearch, {
+    projectTitleByKey: projectTitleByProjectKey,
+    ...(searchEnvironmentLabelById === undefined
+      ? {}
+      : { environmentLabelById: searchEnvironmentLabelById }),
+  });
   const selectedProjectKey = selectedProjectScope?.key ?? null;
   const projectByKey = useMemo(() => {
     const map = new Map<string, EnvironmentProject>();
@@ -298,6 +336,10 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     projectRefs: selectedProjectScope === null ? null : selectedProjectScope.projectRefs,
     searchQuery: props.searchQuery,
     searchMatches: threadSearchMatchByKey,
+    projectTitleByKey: projectTitleByProjectKey,
+    ...(searchEnvironmentLabelById === undefined
+      ? {}
+      : { environmentLabelById: searchEnvironmentLabelById }),
     settlementEnvironmentIds,
     snoozeEnvironmentIds,
     pinReorderEnvironmentIds,
@@ -476,7 +518,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                   )
                 : undefined
             }
-            searchQuery={threadSearch.query}
+            searchQuery={threadSearch.messageQuery}
             pane="sidebar"
             selected={
               !activeNewTask &&

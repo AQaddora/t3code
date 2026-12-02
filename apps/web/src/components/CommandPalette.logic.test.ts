@@ -7,6 +7,7 @@ import {
   newThreadNoProjectIndex,
   buildNestedSearchItems,
   resolveCommandPaletteProject,
+  buildProjectActionItems,
   buildThreadActionItems,
   buildLinkedThreadActionItems,
   filterPinnedBrowseEntries,
@@ -794,6 +795,122 @@ describe("buildThreadActionItems", () => {
       "thread:environment-local:word-fresh",
       "thread:environment-local:prefix-stale",
     ]);
+  });
+
+  it("excludes orphan remote delegates and departed handoff copies even outside delegatedUnderParent", () => {
+    const items = buildThreadActionItems({
+      threads: [
+        makeThread({ id: ThreadId.make("listed"), title: "Deploy fix" }),
+        makeThread({
+          id: ThreadId.make("orphan-delegate"),
+          title: "Deploy fix",
+          delegatedFrom: {
+            environmentId: EnvironmentId.make("env-remote"),
+            threadId: ThreadId.make("archived-parent"),
+            title: "Deploy fix",
+          },
+        }),
+        makeThread({
+          id: ThreadId.make("departed-copy"),
+          title: "Deploy fix",
+          handoff: {
+            handoffId: "h-1",
+            state: "departed",
+            environmentId: EnvironmentId.make("env-remote"),
+            label: "Remote",
+            threadId: ThreadId.make("continued"),
+          },
+        }),
+      ],
+      projectByKey: new Map(),
+      icon: null,
+      runThread: async () => undefined,
+    });
+
+    expect(items.map((item) => item.value)).toEqual(["thread:environment-local:listed"]);
+  });
+
+  it("breaks equal multi-environment ties in favor of the active environment and project", () => {
+    const envRemote = EnvironmentId.make("environment-remote");
+    const activeProjectId = ProjectId.make("project-active");
+    const otherProjectId = ProjectId.make("project-other");
+    const items = buildThreadActionItems({
+      threads: [
+        makeThread({
+          environmentId: envRemote,
+          projectId: activeProjectId,
+          id: ThreadId.make("remote"),
+          title: "Search polish",
+          updatedAt: "2026-03-10T00:00:00.000Z",
+          latestUserMessageAt: "2026-03-10T00:00:00.000Z",
+        }),
+        makeThread({
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          projectId: otherProjectId,
+          id: ThreadId.make("local-other-project"),
+          title: "Search polish",
+          updatedAt: "2026-03-10T00:00:00.000Z",
+          latestUserMessageAt: "2026-03-10T00:00:00.000Z",
+        }),
+        makeThread({
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          projectId: activeProjectId,
+          id: ThreadId.make("local-same-project"),
+          title: "Search polish",
+          updatedAt: "2026-03-10T00:00:00.000Z",
+          latestUserMessageAt: "2026-03-10T00:00:00.000Z",
+        }),
+      ],
+      activeThread: {
+        environmentId: LOCAL_ENVIRONMENT_ID,
+        id: ThreadId.make("current"),
+        projectId: activeProjectId,
+      },
+      projectByKey: new Map(),
+      icon: null,
+      runThread: async () => undefined,
+    });
+
+    const groups = filterCommandPaletteGroups({
+      activeGroups: [],
+      query: "search polish",
+      isInSubmenu: false,
+      projectSearchItems: [],
+      threadSearchItems: items,
+      now: Date.parse("2026-03-20T00:00:00.000Z"),
+    });
+
+    expect(groups[0]?.items.map((item) => item.value)).toEqual([
+      "thread:environment-local:local-same-project",
+      "thread:environment-local:local-other-project",
+      "thread:environment-remote:remote",
+    ]);
+  });
+
+  it("strips home-directory prefixes from project search terms while preserving description", () => {
+    const project = {
+      id: PROJECT_ID,
+      environmentId: LOCAL_ENVIRONMENT_ID,
+      title: "Web App",
+      displayName: "Web App",
+      workspaceRoot: "/Users/theo/code/web-app",
+      repositoryIdentity: null,
+      defaultModelSelection: null,
+      createdAt: "2026-03-01T00:00:00.000Z",
+      updatedAt: "2026-03-01T00:00:00.000Z",
+      scripts: [],
+    };
+    const [item] = buildProjectActionItems({
+      projects: [project],
+      valuePrefix: "project",
+      icon: () => null,
+      runProject: async () => undefined,
+    });
+
+    expect(item?.description).toBe("/Users/theo/code/web-app");
+    expect(item?.searchTerms).toContain("code/web-app");
+    expect(item?.searchTerms.join(" ").toLowerCase()).not.toContain("theo");
+    expect(item?.searchTerms.join(" ").toLowerCase()).not.toContain("users");
   });
 });
 

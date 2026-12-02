@@ -75,6 +75,14 @@ const thread = (
     readonly deletedAt?: DateTime.Utc;
     readonly subagentOf?: ThreadId;
     readonly sideChatOf?: ThreadId;
+    readonly workflowStep?: boolean;
+    readonly delegatedFrom?: {
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+      readonly title: string;
+    };
+    readonly departed?: boolean;
+    readonly createdBy?: "user" | "agent" | "system";
     readonly title?: string;
     readonly settledAt?: DateTime.Utc;
     readonly linkedPullRequest?: ThreadLinkedPullRequest;
@@ -87,8 +95,8 @@ const thread = (
   providerInstanceId,
   occurredAt: at(0),
   payload: {
-    createdBy: "user",
-    creationSource: "web",
+    createdBy: overrides.createdBy ?? "user",
+    creationSource: overrides.createdBy === "agent" ? "mcp" : "web",
     id: threadId,
     projectId,
     title: overrides.title ?? threadId,
@@ -101,6 +109,18 @@ const thread = (
     linkedPullRequest: overrides.linkedPullRequest ?? null,
     branchPullRequest: overrides.branchPullRequest ?? null,
     activeProviderThreadId: null,
+    ...(overrides.delegatedFrom === undefined ? {} : { delegatedFrom: overrides.delegatedFrom }),
+    ...(overrides.departed === true
+      ? {
+          handoff: {
+            handoffId: "handoff-1",
+            state: "departed" as const,
+            environmentId: EnvironmentId.make("env-target"),
+            label: "Target",
+            threadId: ThreadId.make(`moved:${threadId}`),
+          },
+        }
+      : {}),
     lineage: overrides.subagentOf
       ? {
           parentThreadId: overrides.subagentOf,
@@ -114,7 +134,12 @@ const thread = (
             rootThreadId: overrides.sideChatOf,
             sideChat: true,
           }
-        : { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+        : {
+            parentThreadId: null,
+            relationshipToParent: null,
+            rootThreadId: threadId,
+            ...(overrides.workflowStep === true ? { workflowStep: true } : {}),
+          },
     forkedFrom: null,
     createdAt: at(0),
     updatedAt: at(0),
@@ -291,31 +316,33 @@ it.layer(layerTest)("ThreadSearch", (it) => {
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       for (const match of ['"needle"', null]) {
-        const plan = yield* sql<{
-          readonly detail: string;
-        }>`EXPLAIN QUERY PLAN ${ThreadSearch.messageHitsQuery(sql, { match, substrings: "[]", shortSpellings: "[]", hitLimit: 2000, projectIds: null, excludedThreadIds: "[]" })}`;
-        assert.isFalse(
-          plan.some((row) => row.detail.includes("TEMP B-TREE")),
-          plan.map((row) => row.detail).join("\n"),
-        );
-        if (match !== null) {
-          assert.lengthOf(
-            plan.filter((row) =>
-              row.detail.startsWith("SEARCH messages USING INTEGER PRIMARY KEY"),
+        for (const beforeRowid of [undefined, 500]) {
+          const plan = yield* sql<{
+            readonly detail: string;
+          }>`EXPLAIN QUERY PLAN ${ThreadSearch.messageHitsQuery(sql, { match, substrings: "[]", shortSpellings: "[]", hitLimit: 2000, projectIds: null, excludedThreadIds: "[]", ...(beforeRowid === undefined ? {} : { beforeRowid }) })}`;
+          assert.isFalse(
+            plan.some((row) => row.detail.includes("TEMP B-TREE")),
+            plan.map((row) => row.detail).join("\n"),
+          );
+          if (match !== null) {
+            assert.lengthOf(
+              plan.filter((row) =>
+                row.detail.startsWith("SEARCH messages USING INTEGER PRIMARY KEY"),
+              ),
+              1,
+              plan.map((row) => row.detail).join("\n"),
+            );
+          }
+          // A cancelled run can hold tens of thousands of items; scanning them per hit took 50 s.
+          assert.isTrue(
+            plan.some(
+              (row) =>
+                row.detail.includes("orchestration_v2_projection_turn_items_message_ordinal_idx") &&
+                row.detail.includes("<expr>=?"),
             ),
-            1,
             plan.map((row) => row.detail).join("\n"),
           );
         }
-        // A cancelled run can hold tens of thousands of items; scanning them per hit took 50 s.
-        assert.isTrue(
-          plan.some(
-            (row) =>
-              row.detail.includes("orchestration_v2_projection_turn_items_message_ordinal_idx") &&
-              row.detail.includes("<expr>=?"),
-          ),
-          plan.map((row) => row.detail).join("\n"),
-        );
       }
     }),
   );
@@ -549,6 +576,9 @@ it.layer(layerTest)("ThreadSearch", (it) => {
       const project = ProjectId.make("project:search-index-writes");
       const parent = ThreadId.make("thread:index-parent");
       const subagent = ThreadId.make("thread:index-subagent");
+      const remoteDelegate = ThreadId.make("thread:index-remote-delegate");
+      const workflowStep = ThreadId.make("thread:index-workflow-step");
+      const departed = ThreadId.make("thread:index-departed");
       yield* createProject(project);
       yield* Effect.forEach(
         [
@@ -556,6 +586,18 @@ it.layer(layerTest)("ThreadSearch", (it) => {
           message(parent, "index-parent", "assistant", "parent answer"),
           thread(subagent, project, { subagentOf: parent }),
           message(subagent, "index-subagent", "assistant", "subagent answer"),
+          thread(remoteDelegate, project, {
+            delegatedFrom: {
+              environmentId: EnvironmentId.make("env-origin"),
+              threadId: parent,
+              title: "Parent",
+            },
+          }),
+          message(remoteDelegate, "index-remote-delegate", "assistant", "remote delegate answer"),
+          thread(workflowStep, project, { workflowStep: true }),
+          message(workflowStep, "index-workflow-step", "assistant", "workflow step answer"),
+          thread(departed, project, { departed: true }),
+          message(departed, "index-departed", "assistant", "departed answer"),
         ],
         projections.apply,
         { discard: true },
@@ -565,8 +607,22 @@ it.layer(layerTest)("ThreadSearch", (it) => {
         FROM orchestration_v2_message_search AS search
         INNER JOIN orchestration_v2_projection_messages AS messages
           ON messages.rowid = search.rowid
-        WHERE messages.thread_id IN (${parent}, ${subagent})
+        WHERE messages.thread_id IN (${parent}, ${subagent}, ${remoteDelegate}, ${workflowStep}, ${departed})
       `.pipe(Effect.map((rows) => rows.map((row) => row.threadId)));
+      assert.deepEqual(yield* indexedThreads, [parent]);
+
+      // Archiving removes the thread from FTS5; unarchiving restores it.
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET archived_at = '2026-09-27T02:00:00.000Z'
+        WHERE thread_id = ${parent}
+      `;
+      assert.deepEqual(yield* indexedThreads, []);
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET archived_at = NULL
+        WHERE thread_id = ${parent}
+      `;
       assert.deepEqual(yield* indexedThreads, [parent]);
 
       // total_changes counts trigger writes, so 1 means the index was untouched.
@@ -582,6 +638,117 @@ it.layer(layerTest)("ThreadSearch", (it) => {
       assert.strictEqual((yield* changes) - before, 1);
       assert.deepEqual(yield* indexedThreads, [parent]);
     }),
+  );
+
+  it.effect(
+    "excludes remote delegates, workflow steps, and departed moves from message and title search",
+    () =>
+      Effect.gen(function* () {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const search = yield* ThreadSearch.ThreadSearch;
+        const project = ProjectId.make("project:search-excluded-kinds");
+        const listed = ThreadId.make("thread:listed-pelican");
+        const delegate = ThreadId.make("thread:delegate-pelican");
+        const workflow = ThreadId.make("thread:workflow-pelican");
+        const departed = ThreadId.make("thread:departed-pelican");
+        yield* createProject(project);
+        yield* Effect.forEach(
+          [
+            thread(listed, project, { title: "Pelican rollout" }),
+            message(listed, "listed-pelican", "assistant", "pelican payload ready"),
+            thread(delegate, project, {
+              title: "Pelican rollout",
+              delegatedFrom: {
+                environmentId: EnvironmentId.make("env-origin"),
+                threadId: listed,
+                title: "Pelican rollout",
+              },
+            }),
+            message(delegate, "delegate-pelican", "assistant", "pelican payload ready"),
+            thread(workflow, project, { title: "Pelican step", workflowStep: true }),
+            message(workflow, "workflow-pelican", "assistant", "pelican payload ready"),
+            thread(departed, project, { title: "Pelican rollout", departed: true }),
+            message(departed, "departed-pelican", "assistant", "pelican payload ready"),
+          ],
+          projections.apply,
+          { discard: true },
+        );
+        assert.deepEqual(
+          (yield* search.search({ query: "pelican" })).matches.map((m) => m.threadId),
+          [listed],
+        );
+        assert.deepEqual(
+          (yield* search.searchThreads({ query: "pelican" })).matches.map((m) => m.threadId),
+          [listed],
+        );
+      }),
+  );
+
+  it.effect("continues past a single chatty thread that saturates the first hit batch", () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const search = yield* ThreadSearch.ThreadSearch;
+      const sql = yield* SqlClient.SqlClient;
+      const project = ProjectId.make("project:saturation");
+      const older = ThreadId.make("thread:saturation-older");
+      const chatty = ThreadId.make("thread:saturation-chatty");
+      yield* createProject(project);
+      yield* Effect.forEach(
+        [
+          thread(older, project),
+          message(older, "sat-older", "user", "albatross migration notes"),
+          thread(chatty, project),
+        ],
+        projections.apply,
+        { discard: true },
+      );
+      yield* sql`
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2050)
+        INSERT INTO orchestration_v2_projection_messages
+          (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+        SELECT 'sat-chatty-' || i, ${chatty}, 'assistant', 0, ${DateTime.formatIso(at(5))},
+          ${DateTime.formatIso(at(5))}, json_object('text', 'albatross heartbeat ' || i)
+        FROM n
+      `;
+      const { matches } = yield* search.search({ query: "albatross", limit: 5 });
+      assert.deepEqual(matches.map((m) => m.threadId).toSorted(), [chatty, older].toSorted());
+    }),
+  );
+
+  it.effect(
+    "ranks prose above long fenced code dumps and user threads above untouched automated ones",
+    () =>
+      Effect.gen(function* () {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const search = yield* ThreadSearch.ThreadSearch;
+        const project = ProjectId.make("project:quality-damping");
+        const prose = ThreadId.make("thread:prose-plover");
+        const dump = ThreadId.make("thread:dump-plover");
+        const automated = ThreadId.make("thread:auto-plover");
+        yield* createProject(project);
+        const longCode = `Summary.\n\`\`\`ts\n${"const filler = 1;\n".repeat(120)}const plover = true;\n\`\`\``;
+        yield* Effect.forEach(
+          [
+            thread(prose, project),
+            message(prose, "prose-plover", "assistant", "We updated plover routing.", {
+              minute: 2,
+            }),
+            thread(dump, project),
+            message(dump, "dump-plover", "assistant", longCode, { minute: 4 }),
+            thread(automated, project, { createdBy: "agent" }),
+            message(automated, "auto-plover", "assistant", "Scheduled plover check passed.", {
+              minute: 6,
+            }),
+          ],
+          projections.apply,
+          { discard: true },
+        );
+        const { matches } = yield* search.search({ query: "plover" });
+        assert.deepEqual(
+          matches.map((m) => m.threadId),
+          [prose, automated, dump],
+        );
+      }),
   );
 });
 
