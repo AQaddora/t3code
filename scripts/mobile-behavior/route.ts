@@ -259,7 +259,7 @@ export const latencyProxy = Effect.fn("route.latencyProxy")(function* (
         const activeCleanups = [...cleanups];
         cleanups.clear();
         for (const cancel of activeCleanups) cancel();
-        for (const socket of [...allSockets]) socket.destroy();
+        for (const socket of Array.from(allSockets)) socket.destroy();
         return droppedClients;
       };
 
@@ -545,7 +545,7 @@ export const tlsProxy = Effect.fn("route.tlsProxy")(function* (
         const droppedClients = clientSockets.size;
         blackholeHandlers.clear();
         agent.destroy();
-        for (const socket of [...allSockets]) socket.destroy();
+        for (const socket of Array.from(allSockets)) socket.destroy();
         return droppedClients;
       };
 
