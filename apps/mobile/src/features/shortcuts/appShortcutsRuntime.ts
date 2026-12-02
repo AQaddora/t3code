@@ -5,7 +5,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
 import { environmentCatalog } from "../../connection/catalog";
-import { onPostSplashReady } from "../home/home-launch-splash";
+import { onPostLaunchIdleReady } from "../home/home-launch-splash";
 import {
   loadRecentThreadShortcuts,
   saveRecentThreadShortcuts,
@@ -159,10 +159,10 @@ export function installAppShortcuts(navigate: (href: string) => void): () => voi
   if (Platform.OS !== "android") return () => subscription.remove();
 
   // Android launcher shortcuts load SecureStore and subscribe to thread shells; wait until after
-  // the splash screen hides so they never compete with first paint.
+  // launch reaches post-live idle so they never compete with first paint or initial sync.
   let disposed = false;
   let unsubscribeRecents: (() => void) | null = null;
-  const cancelPostSplash = onPostSplashReady(() => {
+  const cancelPostSplash = onPostLaunchIdleReady(() => {
     if (disposed) return;
     const recents = createRecentThreadShortcuts({
       load: loadRecentThreadShortcuts,

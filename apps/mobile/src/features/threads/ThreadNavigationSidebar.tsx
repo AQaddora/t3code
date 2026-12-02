@@ -558,7 +558,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     const signature = homeFirstScreenSignature(snapshot);
     if (signature === lastPersistedSnapshotSigRef.current) return;
     lastPersistedSnapshotSigRef.current = signature;
-    const isInitialCapture = readBootSnapshotSync()?.homeFirstScreen === undefined;
+    const isInitialCapture = (readBootSnapshotSync()?.homeFirstScreen?.rows.length ?? 0) === 0;
     updateBootSnapshot({ homeFirstScreen: snapshot });
     if (isInitialCapture && snapshot.rows.length > 0) {
       flushBootSnapshotSync();

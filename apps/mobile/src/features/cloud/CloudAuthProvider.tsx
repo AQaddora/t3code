@@ -1,7 +1,7 @@
 import { useEffect, type ReactNode } from "react";
 
 import { readBootSnapshotSync } from "../../persistence/boot-snapshot";
-import { onPostSplashReady } from "../home/home-launch-splash";
+import { onPostLaunchIdleReady } from "../home/home-launch-splash";
 import { resolveCloudPublicConfig } from "./publicConfig";
 import { forgetRelayAccount, hasRestoredRelaySession } from "./relaySessionRestore";
 
@@ -42,7 +42,7 @@ export function CloudAuthProvider(props: { readonly children: ReactNode }) {
     if (shouldDeferClerkAttach()) {
       let detach: (() => void) | null = null;
       let cancelled = false;
-      const cancelPending = onPostSplashReady(() => {
+      const cancelPending = onPostLaunchIdleReady(() => {
         if (cancelled) return;
         detach = attachClerkInstance(publishableKey);
       });

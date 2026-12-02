@@ -441,9 +441,8 @@ export function usableRoutes(entry: ConnectionCatalogEntry): ReadonlyArray<Conne
 }
 
 /**
- * The route that connected last time, when a connect may dial it beside the route
- * checks: it is not tried first anyway, and its address names one machine on
- * every network (relay, TLS, or loopback), so no credential reaches a stranger.
+ * The route that connected last time when it may dial beside route checks: index 0 is tried first
+ * anyway, while later routes must prove their host (relay, TLS, or loopback).
  */
 export function earlyDialRoute(
   entry: ConnectionCatalogEntry,
@@ -452,7 +451,8 @@ export function earlyDialRoute(
   const routes = usableRoutes(entry);
   const index = routes.findIndex((route) => connectionRouteId(route.target) === lastRouteId);
   const route = routes[index];
-  if (index <= 0 || route === undefined) return undefined;
+  if (index < 0 || route === undefined) return undefined;
+  if (index === 0) return route;
   return route.target._tag === "RelayConnectionTarget" || routeKeepsItsHost(route)
     ? route
     : undefined;

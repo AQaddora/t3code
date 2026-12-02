@@ -29,7 +29,7 @@ vi.mock("../../persistence/boot-snapshot", () => ({
   readBootSnapshotSync: () => bootSnapshotMock.current,
 }));
 vi.mock("../home/home-launch-splash", () => ({
-  onPostSplashReady: vi.fn(() => () => undefined),
+  onPostLaunchIdleReady: vi.fn(() => () => undefined),
 }));
 
 vi.mock("expo-secure-store", () => ({

@@ -1,7 +1,7 @@
 import Constants from "expo-constants";
 import { Observe } from "expo-observe";
 
-import { onPostSplashReady } from "../home/home-launch-splash";
+import { onPostLaunchIdleReady } from "../home/home-launch-splash";
 
 // Importing expo-observe installs its global JS error handler; reports leave only through the relay.
 const relayUrl: unknown = Constants.expoConfig?.extra?.relay?.url;
@@ -46,10 +46,10 @@ if (!crashReportingAvailable) {
   void setCrashReportsEnabled(false);
 } else {
   // Observe keeps its last configuration across launches; configuring it off while the setting
-  // loads would drop the last session's native crash. Deferred until post-splash so the preference
-  // read never competes with first paint or runs ahead of index.ts's import order.
+  // loads would drop the last session's native crash. Deferred until post-live idle so the
+  // preference read never competes with first paint, initial sync, or index.ts's import order.
   const changedSinceLoad = () => latestConfiguration !== 0;
-  onPostSplashReady(() => {
+  onPostLaunchIdleReady(() => {
     if (changedSinceLoad()) return;
     void import("../../persistence/imperative")
       .then(({ loadPreferences }) => loadPreferences())

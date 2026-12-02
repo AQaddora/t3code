@@ -127,11 +127,15 @@ export class ConnectionDriver extends Context.Service<
 
 /**
  * Holds an early route's progress until the attempt adopts it, so nothing can
- * subscribe to a session that may lose to a better route.
+ * subscribe to a session that may lose to a better route. When the early route
+ * is already index 0, progress flows live until a timeout moves past it.
  */
-const holdProgress = Effect.fnUntraced(function* (reportProgress: ReportProgress) {
+const holdProgress = Effect.fnUntraced(function* (
+  reportProgress: ReportProgress,
+  initiallyAdopted = false,
+) {
   const lock = yield* Semaphore.make(1);
-  let adopted = false;
+  let adopted = initiallyAdopted;
   let held: ConnectionDriverProgress | undefined;
   return {
     reportProgress: (progress: ConnectionDriverProgress) =>
@@ -142,6 +146,11 @@ const holdProgress = Effect.fnUntraced(function* (reportProgress: ReportProgress
           return Effect.void;
         }),
       ),
+    pause: lock.withPermits(1)(
+      Effect.sync(() => {
+        adopted = false;
+      }),
+    ),
     adopt: lock.withPermits(1)(
       Effect.suspend(() => {
         adopted = true;
@@ -204,13 +213,13 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
   const earlyIndex = routes.findIndex(
     (route) => connectionRouteId(route.target) === options.earlyRouteId,
   );
-  const earlyRoute = earlyIndex > 0 ? routes[earlyIndex] : undefined;
+  const earlyRoute = earlyIndex >= 0 ? routes[earlyIndex] : undefined;
   const early =
     earlyRoute === undefined
       ? undefined
       : yield* Effect.gen(function* () {
           const routeScope = yield* Scope.fork(attemptScope);
-          const held = yield* holdProgress(reportProgress);
+          const held = yield* holdProgress(reportProgress, earlyIndex === 0);
           const closed = yield* Ref.make(false);
           const fiber = yield* Effect.forkChild(
             dial(earlyRoute, routeScope, held.reportProgress).pipe(
@@ -227,7 +236,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
             ),
             { startImmediately: true },
           );
-          return { routeScope, fiber, adopt: held.adopt, closed };
+          return { routeScope, fiber, adopt: held.adopt, pause: held.pause, closed };
         });
   const earlyCheckTimeout =
     early !== undefined && earlyRoute !== undefined && routeHttpBaseUrl(earlyRoute) !== null
@@ -327,6 +336,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
             );
             if (!readyBeforeHeadStart) {
               // Unreachable/slow remembered route stays running in the background without blocking later routes.
+              yield* early.pause;
               silent.push({ route, index });
               continue;
             }
@@ -336,10 +346,12 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
               Fiber.join(earlyCheckTimeout).pipe(Effect.as(false)),
             );
             if (!readyBeforeTimeout) {
+              yield* early.pause;
               stillSilent.push({ route, index });
               continue;
             }
           } else if (hasLaterAnsweredCheck(index)) {
+            yield* early.pause;
             silent.push({ route, index });
             continue;
           }

@@ -976,5 +976,132 @@ describe("ConnectionDriver", () => {
           expect(remembered).toContainEqual([plainHttpUrl, true, false]);
         }).pipe(Effect.provide(TestClock.layer())),
     );
+
+    it.effect(
+      "dials a remembered index-0 route immediately without checkRoute and streams progress live",
+      () =>
+        Effect.gen(function* () {
+          const environment = { environmentId: EnvironmentId.make("environment-1"), label: "Host" };
+          const primary = new BearerConnectionTarget({ ...environment, connectionId: "primary" });
+          const alternate = new BearerConnectionTarget({
+            ...environment,
+            connectionId: "alternate",
+          });
+          const primarySession = { closed: Effect.never } as unknown as RpcSession.RpcSession;
+          const primaryConnection = {
+            prepared: { target: primary } as PreparedConnection,
+            session: primarySession,
+          };
+          const releaseDial = yield* Deferred.make<void>();
+          const checked: Array<string> = [];
+          const stages: Array<string> = [];
+
+          const fiber = yield* ConnectionDriver.connectOverRoutes(
+            {
+              target: primary,
+              profile: Option.none(),
+              enabled: true,
+              alternateRoutes: [{ target: alternate, profile: Option.none() }],
+            },
+            (route) =>
+              Effect.sync(() => {
+                checked.push(route.target === primary ? "primary" : "alternate");
+                return "answered" as const;
+              }),
+            (route, reportProgress) =>
+              Effect.gen(function* () {
+                expect(route.target).toBe(primary);
+                yield* reportProgress({
+                  stage: "synchronizing",
+                  prepared: primaryConnection.prepared,
+                  session: primarySession,
+                });
+                yield* Deferred.await(releaseDial);
+                return primaryConnection;
+              }),
+            {
+              earlyRouteId: "primary",
+              reportProgress: (progress) =>
+                Effect.sync(() => {
+                  stages.push(progress.stage);
+                }),
+            },
+          ).pipe(Effect.scoped, Effect.forkChild({ startImmediately: true }));
+
+          // Index-0 early dial publishes synchronizing immediately without waiting on checkRoute(primary).
+          expect(checked).toEqual(["alternate"]);
+          expect(stages).toEqual(["synchronizing"]);
+
+          yield* Deferred.succeed(releaseDial, undefined);
+          const lease = yield* Fiber.join(fiber);
+          expect(lease.prepared.target).toBe(primary);
+        }),
+    );
+
+    it.effect(
+      "pauses index-0 early progress and falls back to an answered alternate when headStart expires",
+      () =>
+        Effect.gen(function* () {
+          const environment = { environmentId: EnvironmentId.make("environment-1"), label: "Host" };
+          const slowPrimary = new BearerConnectionTarget({
+            ...environment,
+            connectionId: "slow-primary",
+          });
+          const fastAlternate = new BearerConnectionTarget({
+            ...environment,
+            connectionId: "fast-alternate",
+          });
+          const alternateConnection = {
+            prepared: { target: fastAlternate } as PreparedConnection,
+            session: { closed: Effect.never } as unknown as RpcSession.RpcSession,
+          };
+          const latePrimaryProgress = yield* Deferred.make<void>();
+          const stages: Array<string> = [];
+
+          const fiber = yield* ConnectionDriver.connectOverRoutes(
+            {
+              target: slowPrimary,
+              profile: Option.none(),
+              enabled: true,
+              alternateRoutes: [{ target: fastAlternate, profile: Option.none() }],
+            },
+            () => Effect.succeed<ConnectionDriver.RouteCheck>("answered"),
+            (route, reportProgress) =>
+              route.target === slowPrimary
+                ? Effect.gen(function* () {
+                    yield* reportProgress({ stage: "preparing" });
+                    yield* Deferred.await(latePrimaryProgress);
+                    yield* reportProgress({
+                      stage: "opening",
+                      prepared: { target: slowPrimary } as PreparedConnection,
+                    });
+                    return yield* Effect.never;
+                  })
+                : Effect.gen(function* () {
+                    yield* Deferred.succeed(latePrimaryProgress, undefined);
+                    yield* Effect.yieldNow;
+                    yield* reportProgress({
+                      stage: "synchronizing",
+                      prepared: alternateConnection.prepared,
+                      session: alternateConnection.session,
+                    });
+                    return alternateConnection;
+                  }),
+            {
+              earlyRouteId: "slow-primary",
+              reportProgress: (progress) =>
+                Effect.sync(() => {
+                  stages.push(progress.stage);
+                }),
+            },
+          ).pipe(Effect.scoped, Effect.forkChild);
+
+          yield* TestClock.adjust("500 millis");
+          const lease = yield* Fiber.join(fiber);
+          expect(lease.prepared.target).toBe(fastAlternate);
+          // Late "opening" from the paused slow-primary must not overwrite fast-alternate progress.
+          expect(stages).toEqual(["preparing", "synchronizing"]);
+        }).pipe(Effect.provide(TestClock.layer())),
+    );
   });
 });
