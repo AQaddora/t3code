@@ -18,17 +18,13 @@ export function FilePreviewGalleryProvider(props: {
   readonly value: FilePreviewGalleryValue;
   readonly children: ReactNode;
 }) {
-  if (typeof props.value === "function") {
-    return (
-      <FilePreviewGallery value={EMPTY_GALLERY}>
-        <LazyFilePreviewGallery value={props.value}>{props.children}</LazyFilePreviewGallery>
-      </FilePreviewGallery>
-    );
-  }
+  const isLazy = typeof props.value === "function";
   return (
-    <LazyFilePreviewGallery value={null}>
-      <FilePreviewGallery value={props.value}>{props.children}</FilePreviewGallery>
-    </LazyFilePreviewGallery>
+    <FilePreviewGallery value={isLazy ? EMPTY_GALLERY : props.value}>
+      <LazyFilePreviewGallery value={isLazy ? props.value : null}>
+        {props.children}
+      </LazyFilePreviewGallery>
+    </FilePreviewGallery>
   );
 }
 
