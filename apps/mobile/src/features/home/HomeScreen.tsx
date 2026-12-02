@@ -200,6 +200,8 @@ const THREAD_LIST_V2_DRAW_DISTANCE = 1_000;
 const FIRST_PAINT_SAFETY_TIMEOUT_MS = 2_000;
 const LAYOUT_ANIMATIONS_IDLE_SETTLE_MS = 750;
 const EMPTY_ENVIRONMENT_LABELS: ReadonlyMap<string, string | null> = new Map();
+const EMPTY_SNOOZE_PRESETS: ReadonlyMap<EnvironmentId, undefined> = new Map();
+const EMPTY_THREAD_LIST_V2_ITEMS: ReadonlyArray<ThreadListV2ListItem> = [];
 const EMPTY_ROW_PERMISSIONS: ReadonlyMap<EnvironmentId, ThreadRowPermissions> = new Map();
 const EMPTY_ROW_PERMISSIONS_ATOM = Atom.make<ReadonlyMap<EnvironmentId, ThreadRowPermissions>>(
   EMPTY_ROW_PERMISSIONS,
@@ -403,17 +405,19 @@ export function HomeScreen(props: HomeScreenProps) {
       providedProjectFilterOptions !== undefined
         ? providedProjectFilterOptions
         : pickableProjectGroups(
-            sortHomeProjectScopes({
-              scopes: projectScopes,
-              threads: props.threads,
-              pendingTasks: [],
-              projectSortOrder: "updated_at",
-            }),
+            firstPaintReady
+              ? sortHomeProjectScopes({
+                  scopes: projectScopes,
+                  threads: props.threads,
+                  pendingTasks: [],
+                  projectSortOrder: "updated_at",
+                })
+              : projectScopes,
           ).map((scope) => ({
             key: scope.key,
             label: scope.title,
           })),
-    [providedProjectFilterOptions, projectScopes, props.threads],
+    [firstPaintReady, providedProjectFilterOptions, projectScopes, props.threads],
   );
   const hasSearchQuery = props.searchQuery.trim().length > 0;
   const projectByKey = useMemo(() => {
@@ -514,7 +518,10 @@ export function HomeScreen(props: HomeScreenProps) {
       ? props.bootFirstScreen.settlementEnvironmentIds
       : settlementEnvironmentIds;
   const { locale: snoozeMenuLocale, presetsByEnvironment: resolvedSnoozePresets } =
-    useThreadListV2SnoozePresets(snoozePresetsByEnvironmentId, now);
+    useThreadListV2SnoozePresets(
+      firstPaintReady ? snoozePresetsByEnvironmentId : EMPTY_SNOOZE_PRESETS,
+      now,
+    );
   const resolveProviderInstance = useThreadRowProviderInstanceResolver(providersByEnvironmentId);
   const pendingOrder = usePendingThreadOrder();
   const {
@@ -543,6 +550,7 @@ export function HomeScreen(props: HomeScreenProps) {
     snoozedShelfExpanded,
     settledShelfExpanded,
     selectedThreadKey,
+    deferSecondaryWork: !firstPaintReady,
   });
   const bootFirstScreenShelfCounts = props.bootFirstScreen?.shelfCounts;
   const threadListV2Items = useMemo(
@@ -579,7 +587,11 @@ export function HomeScreen(props: HomeScreenProps) {
     }
     onSelectThread(thread);
   };
-  useThreadJumpShortcuts(threadListV2Items, selectThread, props.onSelectPendingTask);
+  useThreadJumpShortcuts(
+    firstPaintReady ? threadListV2Items : EMPTY_THREAD_LIST_V2_ITEMS,
+    selectThread,
+    props.onSelectPendingTask,
+  );
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the list's visible range after commit to enable swipe gestures on visible rows once interactive
   useEffect(() => {
     if (firstPaintReady && swipeEnabled) activateVisibleRows(threadListV2Items);
@@ -820,9 +832,9 @@ export function HomeScreen(props: HomeScreenProps) {
     props.selectedEnvironmentId,
     props.selectedProjectKey,
   );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- persists the top-20 Home rows into the synchronous SQLite boot snapshot once shell caches settle
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- persists the top-20 Home rows into the synchronous SQLite boot snapshot once first paint and shell caches settle
   useEffect(() => {
-    if (!shellCachesRead || usingBootFirstScreen || hasSearchQuery) return;
+    if (!firstPaintReady || !shellCachesRead || usingBootFirstScreen || hasSearchQuery) return;
     // Never clobber persisted rows with an empty snapshot while hidden or while any configured
     // environment is still connecting/loading its initial shell snapshot.
     if (
@@ -852,6 +864,7 @@ export function HomeScreen(props: HomeScreenProps) {
     }
   }, [
     activeFilterKey,
+    firstPaintReady,
     hasSearchQuery,
     projectByKey,
     props.catalogState.hasConnections,

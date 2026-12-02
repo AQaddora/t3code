@@ -135,6 +135,8 @@ const LAYOUT_ANIMATIONS_IDLE_SETTLE_MS = 150;
 const EMPTY_ROW_PERMISSIONS_ATOM = Atom.make<ReadonlyMap<EnvironmentId, ThreadRowPermissions>>(
   new Map(),
 );
+const EMPTY_SNOOZE_PRESETS: ReadonlyMap<EnvironmentId, undefined> = new Map();
+const EMPTY_SIDEBAR_LIST_ITEMS: ReadonlyArray<SidebarListItem> = [];
 
 type SidebarListItem =
   | ThreadListV2ListItem
@@ -269,12 +271,14 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     messages,
   );
   const projectFilterOptions = pickableProjectGroups(
-    sortHomeProjectScopes({
-      scopes: projectScopes,
-      threads: effectiveThreads,
-      pendingTasks: [],
-      projectSortOrder: "updated_at",
-    }),
+    firstPaintReady
+      ? sortHomeProjectScopes({
+          scopes: projectScopes,
+          threads: effectiveThreads,
+          pendingTasks: [],
+          projectSortOrder: "updated_at",
+        })
+      : projectScopes,
   ).map((scope) => ({
     key: scope.key,
     label: scope.title,
@@ -351,7 +355,10 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       ? bootFirstScreen.settlementEnvironmentIds
       : settlementEnvironmentIds;
   const { locale: snoozeMenuLocale, presetsByEnvironment: resolvedSnoozePresets } =
-    useThreadListV2SnoozePresets(snoozePresetsByEnvironmentId, now);
+    useThreadListV2SnoozePresets(
+      firstPaintReady ? snoozePresetsByEnvironmentId : EMPTY_SNOOZE_PRESETS,
+      now,
+    );
   const resolveProviderInstance = useThreadRowProviderInstanceResolver(providersByEnvironmentId);
   const pendingOrder = usePendingThreadOrder();
   const {
@@ -380,6 +387,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     snoozedShelfExpanded,
     settledShelfExpanded,
     selectedThreadKey,
+    deferSecondaryWork: !firstPaintReady,
   });
   const bootFirstScreenShelfCounts = bootFirstScreen?.shelfCounts;
   const threadListV2Items = bootFirstScreenShelfCounts
@@ -535,9 +543,9 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     options.selectedEnvironmentId,
     selectedProjectKey,
   );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- persists the top-20 Home/sidebar rows into the synchronous SQLite boot snapshot once shell caches settle
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- persists the top-20 Home/sidebar rows into the synchronous SQLite boot snapshot once first paint and shell caches settle
   useEffect(() => {
-    if (!shellCachesRead || usingBootFirstScreen || hasSearchQuery) return;
+    if (!firstPaintReady || !shellCachesRead || usingBootFirstScreen || hasSearchQuery) return;
     if (
       threadListV2Items.length === 0 &&
       (!props.visible ||
@@ -570,6 +578,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     catalogState.hasPendingShellSnapshot,
     catalogState.hasSyncingConnectedEnvironment,
     catalogState.isLoadingConnections,
+    firstPaintReady,
     hasSearchQuery,
     lastPersistedSnapshotSigRef,
     projectByKey,
@@ -595,7 +604,11 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     workingShelfEnabled,
     rowLayout,
   };
-  useThreadJumpShortcuts(listItems, handleSelectThread, props.onOpenPendingTask);
+  useThreadJumpShortcuts(
+    firstPaintReady ? listItems : EMPTY_SIDEBAR_LIST_ITEMS,
+    handleSelectThread,
+    props.onOpenPendingTask,
+  );
   const sidebarItemsAreEqual = (previous: SidebarListItem, item: SidebarListItem): boolean => {
     if (isThreadListV2ListItem(previous) && isThreadListV2ListItem(item)) {
       return threadListV2ListItemsAreEqual(previous, item);
@@ -848,6 +861,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     </View>
   );
 
+  const visibleListItems = listItems;
   const estimatedListWidth = Math.round(props.width > 0 ? props.width : windowWidth);
   const estimatedListHeight = Math.round(windowHeight);
   const handleListLoad = () => {
@@ -875,7 +889,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                   onTouchStart={(event) => trackListTouches(event, true)}
                   onTouchEnd={(event) => trackListTouches(event, false)}
                   onTouchCancel={(event) => trackListTouches(event, false)}
-                  data={listItems}
+                  data={visibleListItems}
                   drawDistance={
                     firstPaintReady ? SIDEBAR_DRAW_DISTANCE : SIDEBAR_INITIAL_DRAW_DISTANCE
                   }
@@ -950,7 +964,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                   onTouchStart={(event) => trackListTouches(event, true)}
                   onTouchEnd={(event) => trackListTouches(event, false)}
                   onTouchCancel={(event) => trackListTouches(event, false)}
-                  data={listItems}
+                  data={visibleListItems}
                   drawDistance={
                     firstPaintReady ? SIDEBAR_DRAW_DISTANCE : SIDEBAR_INITIAL_DRAW_DISTANCE
                   }

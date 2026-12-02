@@ -7,6 +7,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Scope from "effect/Scope";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -1101,6 +1102,78 @@ describe("ConnectionDriver", () => {
           expect(lease.prepared.target).toBe(fastAlternate);
           // Late "opening" from the paused slow-primary must not overwrite fast-alternate progress.
           expect(stages).toEqual(["preparing", "synchronizing"]);
+        }).pipe(Effect.provide(TestClock.layer())),
+    );
+
+    it.effect(
+      "returns an alternate winning route immediately without blocking on slow early-dial teardown",
+      () =>
+        Effect.gen(function* () {
+          const environment = { environmentId: EnvironmentId.make("environment-1"), label: "Host" };
+          const slowPrimary = new BearerConnectionTarget({
+            ...environment,
+            connectionId: "slow-primary",
+          });
+          const fastAlternate = new BearerConnectionTarget({
+            ...environment,
+            connectionId: "fast-alternate",
+          });
+          const alternateConnection = {
+            prepared: { target: fastAlternate } as PreparedConnection,
+            session: { closed: Effect.never } as unknown as RpcSession.RpcSession,
+          };
+          let primaryInterrupted = false;
+          let primaryFinalizerDone = false;
+          let primaryScopeClosed = false;
+
+          const leaseScope = yield* Scope.make();
+          const fiber = yield* ConnectionDriver.connectOverRoutes(
+            {
+              target: slowPrimary,
+              profile: Option.none(),
+              enabled: true,
+              alternateRoutes: [{ target: fastAlternate, profile: Option.none() }],
+            },
+            () => Effect.succeed<ConnectionDriver.RouteCheck>("answered"),
+            (route) =>
+              route.target === slowPrimary
+                ? Effect.gen(function* () {
+                    yield* Effect.addFinalizer(() =>
+                      Effect.sync(() => {
+                        primaryScopeClosed = true;
+                      }),
+                    );
+                    return yield* Effect.never.pipe(
+                      Effect.onInterrupt(() =>
+                        Effect.sync(() => {
+                          primaryInterrupted = true;
+                        }).pipe(
+                          Effect.andThen(Effect.sleep("1 seconds")),
+                          Effect.andThen(
+                            Effect.sync(() => {
+                              primaryFinalizerDone = true;
+                            }),
+                          ),
+                        ),
+                      ),
+                    );
+                  })
+                : Effect.succeed(alternateConnection),
+            { earlyRouteId: "slow-primary" },
+          ).pipe(Scope.provide(leaseScope), Effect.forkChild);
+
+          yield* TestClock.adjust("500 millis");
+          const lease = yield* Fiber.join(fiber);
+          expect(lease.prepared.target).toBe(fastAlternate);
+          expect(primaryInterrupted).toBe(true);
+          expect(primaryFinalizerDone).toBe(false);
+          expect(primaryScopeClosed).toBe(false);
+
+          yield* TestClock.adjust("1 seconds");
+          expect(primaryFinalizerDone).toBe(true);
+          expect(primaryScopeClosed).toBe(true);
+
+          yield* Scope.close(leaseScope, Exit.void);
         }).pipe(Effect.provide(TestClock.layer())),
     );
   });

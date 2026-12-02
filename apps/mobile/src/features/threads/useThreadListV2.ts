@@ -90,8 +90,9 @@ export function useThreadListV2(input: {
   readonly snoozedShelfExpanded: boolean;
   readonly settledShelfExpanded: boolean;
   readonly selectedThreadKey: string | null;
+  readonly deferSecondaryWork?: boolean;
 }) {
-  const { threads, workingShelfEnabled } = input;
+  const { threads, workingShelfEnabled, deferSecondaryWork = false } = input;
   const unarchivedThreads = useMemo(
     () => threads.filter((thread) => thread.archivedAt === null),
     [threads],
@@ -114,8 +115,9 @@ export function useThreadListV2(input: {
     () => observeInbox(workingShelfEnabled ? threads : null, inboxVersion),
     [threads, workingShelfEnabled, inboxVersion],
   );
-  // Compute move availability per section in one pass; skip completely when reordering is disabled.
+  // Compute move availability per section in one pass; skip completely when reordering is disabled or before first paint.
   const moveAvailability = useMemo(() => {
+    if (deferSecondaryWork) return EMPTY_MOVE_AVAILABILITY;
     const includePinned = input.pinReorderEnvironmentIds.size > 0;
     const includeActive = !workingShelfEnabled && input.activeReorderEnvironmentIds.size > 0;
     if (!includePinned && !includeActive) return EMPTY_MOVE_AVAILABILITY;
@@ -163,6 +165,7 @@ export function useThreadListV2(input: {
     input.snoozeEnvironmentIds,
     input.queuedThreadKeys,
     workingShelfEnabled,
+    deferSecondaryWork,
   ]);
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const scopes = useMemo(
@@ -309,6 +312,7 @@ export function useThreadListV2(input: {
         moveAvailability,
         shelfPreferencesLoading: !input.shelfPreferencesLoaded,
         resolve: keepMarked,
+        ...(deferSecondaryWork ? { maxItems: 20 } : {}),
       }),
     [
       layout,
@@ -321,6 +325,7 @@ export function useThreadListV2(input: {
       input.queuedThreadKeys,
       moveAvailability,
       input.shelfPreferencesLoaded,
+      deferSecondaryWork,
     ],
   );
   return { layout, items, contentOnlyThreadKeys, olderSettledShelf };

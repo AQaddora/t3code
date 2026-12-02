@@ -2100,4 +2100,53 @@ describe("selectTopSettledThreads", () => {
     expect(expanded.items.map((item) => item.thread.id)).toEqual(expectedTop10);
     expect(expanded.hiddenSettledCount).toBe(490);
   });
+
+  it("caps emitted items with maxItems while matching the prefix of the full list", () => {
+    const threads = [
+      ...Array.from({ length: 12 }, (_, index) =>
+        makeThread({
+          id: ThreadId.make(`active-${index}`),
+          title: `Active ${index}`,
+          updatedAt: new Date(Date.parse(NOW) - index * 60_000).toISOString(),
+        }),
+      ),
+      ...Array.from({ length: 15 }, (_, index) =>
+        makeThread({
+          id: ThreadId.make(`settled-${index}`),
+          title: `Settled ${index}`,
+          settledOverride: "settled",
+          settledAt: new Date(Date.parse(NOW) - index * 60_000).toISOString(),
+        }),
+      ),
+    ];
+    const layout = buildThreadListV2Items({
+      threads,
+      environmentId: null,
+      searchQuery: "",
+      settledLimit: 15,
+      settledShelfExpanded: true,
+      now: NOW,
+    });
+    const full = buildThreadListV2ListItems({
+      items: layout.items,
+      pendingTasks: [],
+      settledCount: layout.settledCount,
+      settledShelfExpanded: true,
+      settledShelfHeaderIndex: layout.settledShelfHeaderIndex,
+      snoozeLabelNow: NOW,
+    });
+    const capped = buildThreadListV2ListItems({
+      items: layout.items,
+      pendingTasks: [],
+      settledCount: layout.settledCount,
+      settledShelfExpanded: true,
+      settledShelfHeaderIndex: layout.settledShelfHeaderIndex,
+      snoozeLabelNow: NOW,
+      maxItems: 20,
+    });
+    expect(capped).toHaveLength(20);
+    // Keys and item contents match the prefix; only the last item's trailing divider can differ at the cut.
+    expect(capped.map((entry) => entry.key)).toEqual(full.slice(0, 20).map((entry) => entry.key));
+    expect(capped.slice(0, 19)).toEqual(full.slice(0, 19));
+  });
 });

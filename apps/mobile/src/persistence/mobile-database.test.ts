@@ -187,4 +187,59 @@ describe("mobile database", () => {
         expect(openDatabaseSync).toHaveBeenCalledTimes(2);
       }),
   );
+
+  it.effect("reads server-config synchronously when getFirstSync is available", () =>
+    Effect.gen(function* () {
+      const { DatabaseSync } = yield* Effect.promise(() => import("node:sqlite"));
+      const sqlite = new DatabaseSync(":memory:");
+      sqlite.exec(`PRAGMA user_version = ${MobileDatabase.MOBILE_DATABASE_SCHEMA_VERSION}`);
+      sqlite.exec(`
+        CREATE TABLE client_cache (
+          environment_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          cache_key TEXT NOT NULL,
+          schema_version INTEGER NOT NULL,
+          payload TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (environment_id, kind, cache_key)
+        ) WITHOUT ROWID;
+      `);
+      const getFirstSync = vi.fn((sql: string, ...args: Array<string | number>) =>
+        sqlite.prepare(sql).get(...args),
+      );
+      const getFirstAsync = vi.fn(async (sql: string, ...args: Array<string | number>) =>
+        sqlite.prepare(sql).get(...args),
+      );
+      openDatabaseSync.mockReturnValueOnce({
+        execSync: (sql: string) => sqlite.exec(sql),
+        getFirstSync,
+        runSync: (sql: string, ...args: Array<string | number>) => sqlite.prepare(sql).run(...args),
+        withTransactionSync: (task: () => void) => task(),
+        runAsync: async (sql: string, ...args: Array<string | number>) =>
+          sqlite.prepare(sql).run(...args),
+        getFirstAsync,
+        getAllAsync: async (sql: string, ...args: Array<string | number>) =>
+          sqlite.prepare(sql).all(...args),
+        closeAsync: async () => sqlite.close(),
+      });
+
+      const database = yield* MobileDatabase.make;
+      yield* database.saveCache(environmentId, "server-config", "snapshot", 1, '{"ok":true}');
+      yield* database.saveCache(environmentId, "shell", "snapshot", 1, '{"threads":[]}');
+      getFirstSync.mockClear();
+      getFirstAsync.mockClear();
+
+      expect(yield* database.loadCache(environmentId, "server-config", "snapshot")).toEqual(
+        Option.some('{"ok":true}'),
+      );
+      expect(getFirstSync).toHaveBeenCalledTimes(1);
+      expect(getFirstAsync).toHaveBeenCalledTimes(0);
+
+      // Under non-iOS runtimes, shell stays async to avoid stalling non-iOS first paint.
+      expect(yield* database.loadCache(environmentId, "shell", "snapshot")).toEqual(
+        Option.some('{"threads":[]}'),
+      );
+      expect(getFirstAsync).toHaveBeenCalledTimes(1);
+    }),
+  );
 });

@@ -24,6 +24,7 @@ import {
 import { AndroidHomeFabLayout } from "./AndroidHomeFab";
 import { HomeScreen } from "./HomeScreen";
 import { homeFirstScreenFilterKey, readHomeBootFirstScreenSync } from "./home-boot-snapshot";
+import { useHomeFirstPaintReady } from "./home-first-paint-gate";
 import { useHomeListOptions } from "./home-list-options";
 import {
   runWhenHomeCovered,
@@ -126,6 +127,7 @@ export function HomeRouteScreen() {
     setSelectedProjectKey,
   } = useHomeListOptions(availableEnvironmentIds);
   const shellCachesRead = useAtomValue(shellCachesReadAtom);
+  const firstPaintReady = useHomeFirstPaintReady();
   const requestedFilterKey = homeFirstScreenFilterKey(
     requestedOptions.selectedEnvironmentId,
     requestedOptions.selectedProjectKey,
@@ -155,17 +157,19 @@ export function HomeRouteScreen() {
   const projectFilterOptions = useMemo(
     () =>
       pickableProjectGroups(
-        sortHomeProjectScopes({
-          scopes: projectScopes,
-          threads: effectiveThreads,
-          pendingTasks: [],
-          projectSortOrder: "updated_at",
-        }),
+        firstPaintReady
+          ? sortHomeProjectScopes({
+              scopes: projectScopes,
+              threads: effectiveThreads,
+              pendingTasks: [],
+              projectSortOrder: "updated_at",
+            })
+          : projectScopes,
       ).map((scope) => ({
         key: scope.key,
         label: scope.title,
       })),
-    [projectScopes, effectiveThreads],
+    [firstPaintReady, projectScopes, effectiveThreads],
   );
   const selectedProjectKey =
     resolveHomeProjectFilterScope(projectScopes, effectiveProjects, listOptions)?.key ?? null;

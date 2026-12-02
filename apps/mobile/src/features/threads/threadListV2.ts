@@ -678,10 +678,13 @@ export function buildThreadListV2ListItems(input: {
   readonly moveAvailability?: ReadonlyMap<string, ThreadMoveAvailability>;
   readonly shelfPreferencesLoading?: boolean;
   readonly resolve?: MessageResolver;
+  /** Cap emitted rows (e.g. first paint) to avoid formatting off-screen rows before splash hides. */
+  readonly maxItems?: number;
 }): ThreadListV2ListItem[] {
   const resolve = input.resolve ?? m;
   const queuedThreadKeys = input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined;
-  const threadItems = input.items.map((item): ThreadListV2ListItem => {
+  const maxItems = input.maxItems ?? Number.POSITIVE_INFINITY;
+  const toThreadItem = (item: ThreadListV2Item): ThreadListV2ListItem => {
     const snoozeWakeLabelText =
       item.snoozed && item.thread.snoozedUntil != null && input.snoozeLabelNow !== undefined
         ? snoozeWakeLabel(item.thread.snoozedUntil, { now: input.snoozeLabelNow }, resolve)
@@ -711,26 +714,36 @@ export function buildThreadListV2ListItems(input: {
       canMoveUp: move?.canMoveUp === true,
       canMoveDown: move?.canMoveDown === true,
     };
-  });
-  const pendingItems = input.pendingTasks.map((pendingTask, index): ThreadListV2ListItem => ({
-    type: "v2-pending",
-    key: `v2-${pendingTask.key}`,
-    pendingTask,
-    showPendingDivider: index === 0,
-    showTrailingDivider: false,
-  }));
+  };
+  const result: ThreadListV2ListItem[] = [];
+  const pushThreadRange = (start: number, end: number) => {
+    const limit = Math.min(end, start + Math.max(0, maxItems - result.length));
+    for (let index = start; index < limit; index += 1) {
+      result.push(toThreadItem(input.items[index]!));
+    }
+  };
+  for (let index = 0; index < input.pendingTasks.length && result.length < maxItems; index += 1) {
+    const pendingTask = input.pendingTasks[index]!;
+    result.push({
+      type: "v2-pending",
+      key: `v2-${pendingTask.key}`,
+      pendingTask,
+      showPendingDivider: index === 0,
+      showTrailingDivider: false,
+    });
+  }
   const workingCount = input.workingCount ?? 0;
   const workingShelfHeaderIndex = input.workingShelfHeaderIndex ?? null;
   const snoozedCount = input.snoozedCount ?? 0;
   const snoozedShelfHeaderIndex = input.snoozedShelfHeaderIndex ?? null;
   const settledCount = input.settledCount ?? 0;
   const settledShelfHeaderIndex = input.settledShelfHeaderIndex ?? null;
-  const snoozedEnd = settledShelfHeaderIndex ?? threadItems.length;
+  const snoozedEnd = settledShelfHeaderIndex ?? input.items.length;
   const workingEnd = snoozedShelfHeaderIndex ?? snoozedEnd;
   const activeEnd = workingShelfHeaderIndex ?? workingEnd;
-  const result: ThreadListV2ListItem[] = [...pendingItems, ...threadItems.slice(0, activeEnd)];
+  pushThreadRange(0, activeEnd);
   const shelfDisabled = input.shelfPreferencesLoading === true;
-  if (workingShelfHeaderIndex !== null && workingCount > 0) {
+  if (result.length < maxItems && workingShelfHeaderIndex !== null && workingCount > 0) {
     result.push({
       type: "v2-working-shelf",
       key: "v2-working-shelf",
@@ -738,9 +751,9 @@ export function buildThreadListV2ListItems(input: {
       expanded: input.workingShelfExpanded === true,
       disabled: shelfDisabled,
     });
-    result.push(...threadItems.slice(workingShelfHeaderIndex, workingEnd));
+    pushThreadRange(workingShelfHeaderIndex, workingEnd);
   }
-  if (snoozedShelfHeaderIndex !== null && snoozedCount > 0) {
+  if (result.length < maxItems && snoozedShelfHeaderIndex !== null && snoozedCount > 0) {
     result.push({
       type: "v2-snoozed-shelf",
       key: "v2-snoozed-shelf",
@@ -748,9 +761,9 @@ export function buildThreadListV2ListItems(input: {
       expanded: input.snoozedShelfExpanded === true,
       disabled: shelfDisabled,
     });
-    result.push(...threadItems.slice(snoozedShelfHeaderIndex, snoozedEnd));
+    pushThreadRange(snoozedShelfHeaderIndex, snoozedEnd);
   }
-  if (settledShelfHeaderIndex !== null && settledCount > 0) {
+  if (result.length < maxItems && settledShelfHeaderIndex !== null && settledCount > 0) {
     result.push({
       type: "v2-settled-shelf",
       key: "v2-settled-shelf",
@@ -758,7 +771,7 @@ export function buildThreadListV2ListItems(input: {
       expanded: input.settledShelfExpanded !== false,
       disabled: shelfDisabled,
     });
-    result.push(...threadItems.slice(settledShelfHeaderIndex));
+    pushThreadRange(settledShelfHeaderIndex, input.items.length);
   }
   return result.map((entry, index) => {
     if (entry.type !== "v2-thread" && entry.type !== "v2-pending") return entry;

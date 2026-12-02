@@ -70,6 +70,23 @@ function resolveOpenDatabaseSync(): ((name: string) => SQLiteDatabase) | null {
   }
 }
 
+let cachedIsIosRuntime: boolean | undefined;
+
+function isIosRuntime(): boolean {
+  if (cachedIsIosRuntime !== undefined) return cachedIsIosRuntime;
+  if (typeof process !== "undefined" && Boolean(process.env?.VITEST)) {
+    cachedIsIosRuntime = false;
+    return false;
+  }
+  try {
+    const rn = require("react-native") as { readonly Platform?: { readonly OS?: string } };
+    cachedIsIosRuntime = rn.Platform?.OS === "ios";
+  } catch {
+    cachedIsIosRuntime = false;
+  }
+  return cachedIsIosRuntime;
+}
+
 function migrateDatabaseSync(database: SQLiteDatabase): void {
   database.execSync(
     "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
@@ -223,30 +240,34 @@ const makeAvailable = Effect.gen(function* () {
                      WHERE environment_id = ? AND kind = ? AND cache_key = ?
                        AND (kind != 'pull-request' OR updated_at >= ?)`;
       const minUpdatedAt = now - 30 * 24 * 60 * 60_000;
-      const row =
-        kind === "server-config" && typeof database.getFirstSync === "function"
-          ? yield* Effect.try({
-              try: () =>
-                database.getFirstSync<{ readonly payload: string }>(
-                  sql,
-                  environmentId,
-                  kind,
-                  cacheKey,
-                  minUpdatedAt,
-                ),
-              catch: databaseError("load-cache"),
-            })
-          : yield* Effect.tryPromise({
-              try: () =>
-                database.getFirstAsync<{ readonly payload: string }>(
-                  sql,
-                  environmentId,
-                  kind,
-                  cacheKey,
-                  minUpdatedAt,
-                ),
-              catch: databaseError("load-cache"),
-            });
+      // Read small boot-critical caches synchronously when safe so live deltas from iOS
+      // T3EarlySocket never wait behind UI module evaluation on an async SQLite bridge hop.
+      const readSync =
+        typeof database.getFirstSync === "function" &&
+        (kind === "server-config" || (isIosRuntime() && (kind === "shell" || kind === "thread")));
+      const row = readSync
+        ? yield* Effect.try({
+            try: () =>
+              database.getFirstSync<{ readonly payload: string }>(
+                sql,
+                environmentId,
+                kind,
+                cacheKey,
+                minUpdatedAt,
+              ),
+            catch: databaseError("load-cache"),
+          })
+        : yield* Effect.tryPromise({
+            try: () =>
+              database.getFirstAsync<{ readonly payload: string }>(
+                sql,
+                environmentId,
+                kind,
+                cacheKey,
+                minUpdatedAt,
+              ),
+            catch: databaseError("load-cache"),
+          });
       return Option.fromNullishOr(row?.payload);
     }),
     listCache: Effect.fn("MobileDatabase.listCache")((kind) =>

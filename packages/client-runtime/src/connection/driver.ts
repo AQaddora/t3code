@@ -221,7 +221,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
           const routeScope = yield* Scope.fork(attemptScope);
           const held = yield* holdProgress(reportProgress, earlyIndex === 0);
           const closed = yield* Ref.make(false);
-          const fiber = yield* Effect.forkChild(
+          const fiber = yield* Effect.forkIn(
             dial(earlyRoute, routeScope, held.reportProgress).pipe(
               Effect.tap((result) => {
                 if (result._tag !== "Success" || result.success.session.closed === undefined) {
@@ -234,6 +234,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
                 );
               }),
             ),
+            routeScope,
             { startImmediately: true },
           );
           return { routeScope, fiber, adopt: held.adopt, pause: held.pause, closed };
@@ -424,13 +425,16 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     );
   });
   return yield* tryRoutes.pipe(
-    Effect.onExit(() =>
-      early === undefined || earlyConsumed
-        ? Effect.void
-        : Fiber.interrupt(early.fiber).pipe(
-            Effect.andThen(Scope.close(early.routeScope, Exit.void)),
-          ),
-    ),
+    Effect.onExit((exit) => {
+      if (early === undefined || earlyConsumed) return Effect.void;
+      const cleanup = Fiber.interrupt(early.fiber).pipe(
+        Effect.andThen(Scope.close(early.routeScope, Exit.void)),
+      );
+      // Do not block a winning alternate route behind a slow teardown (e.g. half-open WS).
+      return Exit.isSuccess(exit)
+        ? cleanup.pipe(Effect.forkIn(attemptScope, { startImmediately: true }), Effect.asVoid)
+        : cleanup;
+    }),
   );
 });
 

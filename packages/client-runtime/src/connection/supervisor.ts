@@ -776,9 +776,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const establishSpeculativeConnection = Effect.fnUntraced(function* (nextGeneration: number) {
     const dial = Effect.gen(function* () {
       const entryForDial = yield* Ref.get(currentEntry);
-      return yield* driver.connect(entryForDial, () => Effect.void, {
-        lastRouteId: yield* Ref.get(lastRouteId),
-      });
+      // Omit lastRouteId on warm-resume replacement so checkRoute evicts blackholed keep-alives
+      // across routes instead of early-dialing onto a dead pooled socket.
+      return yield* driver.connect(entryForDial, () => Effect.void);
     });
     if (usesRelay) {
       return yield* traceRelayEstablishment(dial, 1, nextGeneration, Option.none());
