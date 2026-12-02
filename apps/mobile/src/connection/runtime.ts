@@ -1,4 +1,5 @@
 import { Connection, EnvironmentRegistry } from "@t3tools/client-runtime/connection";
+import { Persistence } from "@t3tools/client-runtime/platform";
 import type { PullRequestDiffLoader } from "@t3tools/client-runtime/state/pull-requests";
 import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
 import {
@@ -17,6 +18,7 @@ import { onPostSplashReady } from "../features/home/home-launch-splash";
 import type { FoundationHotModule } from "../lib/foundation-fast-refresh";
 import { hotSwappableAtomRuntime } from "../lib/hot-swappable-atom-runtime";
 import * as Runtime from "../lib/runtime";
+import { readBootSnapshotSync, updateBootSnapshot } from "../persistence/boot-snapshot";
 import * as MobileStorage from "../persistence/mobile-storage";
 import { appAtomRegistry } from "../state/atom-registry";
 import { markPerfProbe } from "./app-state-wakeups";
@@ -121,6 +123,26 @@ type ConnectionLayerSource =
   | typeof layerPostSplashBackgroundActivityReporter
   | typeof layerFirstRequestQueuedMark;
 
+const layerMobileSyncRefs = Layer.mergeAll(
+  Layer.succeed(EnvironmentRegistry.LastConnectedRoutes, {
+    get: Effect.fn("EnvironmentRegistry.LastConnectedRoutes.get")((environmentId) =>
+      Effect.sync(() => readBootSnapshotSync()?.lastConnectedRoutes?.[environmentId]),
+    ),
+    remember: Effect.fn("EnvironmentRegistry.LastConnectedRoutes.remember")(
+      (environmentId, routeId) =>
+        Effect.sync(() => {
+          if (readBootSnapshotSync()?.lastConnectedRoutes?.[environmentId] === routeId) return;
+          updateBootSnapshot({
+            lastConnectedRoutes: {
+              [environmentId]: routeId,
+            },
+          });
+        }),
+    ),
+  }),
+  Layer.succeed(Persistence.FirstCacheSaveDelay, "3 seconds"),
+);
+
 const layerProvidedClientConnection = layerSnapshotLoader.pipe(
   Layer.provideMerge(
     Connection.layerWithOptions({
@@ -143,6 +165,7 @@ const layerProvidedClientConnection = layerSnapshotLoader.pipe(
       Runtime.layer,
       layerProvidedConnectionPlatform,
       BackgroundActivity.layerObserver,
+      layerMobileSyncRefs,
     ),
   ),
 );

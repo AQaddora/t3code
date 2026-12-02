@@ -45,12 +45,13 @@ export interface BootSnapshotPreferences {
 }
 
 export interface BootSnapshotSyncCursor {
-  readonly shellSequence: number;
-  readonly origin: unknown;
-  readonly knownProjectIdentities?: Readonly<Record<string, string>>;
+  readonly shellSequence?: number;
+  readonly origin?: unknown;
+  readonly knownProjectIdentities?: string;
   readonly knownConfigDigest?: string;
   readonly activeThreadId?: string;
   readonly threadSequence?: number;
+  readonly threadSequences?: Readonly<Record<string, number>>;
 }
 
 export interface BootSnapshotHomeRowPreview {
@@ -103,6 +104,7 @@ export interface BootSnapshotActiveThreadTail {
 export interface BootSnapshot {
   readonly preferences?: BootSnapshotPreferences;
   readonly syncCursors?: Readonly<Record<string, BootSnapshotSyncCursor>>;
+  readonly lastConnectedRoutes?: Readonly<Record<string, string>>;
   readonly homeFirstScreen?: BootSnapshotHomeFirstScreen;
   readonly activeThreadTail?: BootSnapshotActiveThreadTail;
   readonly threadRowHeights?: ThreadRowHeightSnapshot;
@@ -236,6 +238,10 @@ function mergeSnapshots(current: BootSnapshot | null, patch: Partial<BootSnapsho
     patch.syncCursors !== undefined
       ? { ...base.syncCursors, ...patch.syncCursors }
       : base.syncCursors;
+  const nextLastConnectedRoutes =
+    patch.lastConnectedRoutes !== undefined
+      ? { ...base.lastConnectedRoutes, ...patch.lastConnectedRoutes }
+      : base.lastConnectedRoutes;
   const nextHomeFirstScreen =
     patch.homeFirstScreen !== undefined
       ? boundHomeFirstScreen(patch.homeFirstScreen)
@@ -262,6 +268,9 @@ function mergeSnapshots(current: BootSnapshot | null, patch: Partial<BootSnapsho
     ...patch,
     ...(nextPreferences !== undefined ? { preferences: nextPreferences } : {}),
     ...(nextSyncCursors !== undefined ? { syncCursors: nextSyncCursors } : {}),
+    ...(nextLastConnectedRoutes !== undefined
+      ? { lastConnectedRoutes: nextLastConnectedRoutes }
+      : {}),
     ...(nextHomeFirstScreen !== undefined ? { homeFirstScreen: nextHomeFirstScreen } : {}),
     ...(nextActiveThreadTail !== undefined ? { activeThreadTail: nextActiveThreadTail } : {}),
     ...(nextThreadRowHeights !== undefined ? { threadRowHeights: nextThreadRowHeights } : {}),
@@ -369,6 +378,34 @@ export function updateBootSnapshot(patch: Partial<BootSnapshot>): void {
   const current = cacheLoaded ? cachedSnapshot : readBootSnapshotSync();
   cacheLoaded = true;
   cachedSnapshot = mergeSnapshots(current, patch);
+  dirty = true;
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer);
+  }
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    flushBootSnapshotSync();
+  }, WRITE_DEBOUNCE_MS);
+}
+
+/** Removes persisted sync cursor and route memory for one environment. */
+export function clearBootSnapshotEnvironment(environmentId: string): void {
+  const current = cacheLoaded ? cachedSnapshot : readBootSnapshotSync();
+  if (current === null) return;
+  const hasCursor = current.syncCursors !== undefined && environmentId in current.syncCursors;
+  const hasRoute =
+    current.lastConnectedRoutes !== undefined && environmentId in current.lastConnectedRoutes;
+  if (!hasCursor && !hasRoute) return;
+  const nextSyncCursors = hasCursor ? { ...current.syncCursors } : undefined;
+  if (nextSyncCursors) delete nextSyncCursors[environmentId];
+  const nextRoutes = hasRoute ? { ...current.lastConnectedRoutes } : undefined;
+  if (nextRoutes) delete nextRoutes[environmentId];
+  cacheLoaded = true;
+  cachedSnapshot = {
+    ...current,
+    ...(nextSyncCursors !== undefined ? { syncCursors: nextSyncCursors } : {}),
+    ...(nextRoutes !== undefined ? { lastConnectedRoutes: nextRoutes } : {}),
+  };
   dirty = true;
   if (flushTimer !== null) {
     clearTimeout(flushTimer);

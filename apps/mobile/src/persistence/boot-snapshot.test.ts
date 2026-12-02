@@ -148,7 +148,7 @@ describe("client_boot_snapshot", () => {
         "env-1": {
           shellSequence: 42,
           origin: { epoch: 1 },
-          knownProjectIdentities: { "proj-1": "hash-1" },
+          knownProjectIdentities: "identities-hash-1",
           knownConfigDigest: "cfg-1",
           activeThreadId: "thread-1",
           threadSequence: 7,

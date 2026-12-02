@@ -3,14 +3,37 @@
 // gt-react-native's Babel plugin would inject these; plain imports keep the Metro and Babel config unchanged.
 import "@formatjs/intl-getcanonicallocales/polyfill";
 import "@formatjs/intl-locale/polyfill";
-// Skip shouldPolyfill(): when native Intl.DisplayNames/PluralRules are missing, FormatJS runs
+// Skip shouldPolyfill(): when native Intl.PluralRules is missing, FormatJS runs
 // intl-localematcher across the full generated locale lists on every Hermes cold start.
-import "@formatjs/intl-displaynames/polyfill-force";
-import "@formatjs/intl-displaynames/locale-data/en";
+// Intl.DisplayNames is only needed for non-standard locales or Settings > Voice; install it
+// lazily on first access so its large English locale-data table stays off the cold-start path.
 import "@formatjs/intl-pluralrules/polyfill-force";
 // Eagerly load only English at cold start; non-English plural rules load lazily alongside catalogs.
 import "@formatjs/intl-pluralrules/locale-data/en";
 import { Platform } from "react-native";
+
+let displayNamesPolyfillLoaded = false;
+Object.defineProperty(Intl, "DisplayNames", {
+  configurable: true,
+  enumerable: false,
+  get() {
+    if (!displayNamesPolyfillLoaded) {
+      displayNamesPolyfillLoaded = true;
+      require("@formatjs/intl-displaynames/polyfill-force");
+      require("@formatjs/intl-displaynames/locale-data/en");
+    }
+    return Intl.DisplayNames;
+  },
+  set(value: typeof Intl.DisplayNames) {
+    displayNamesPolyfillLoaded = true;
+    Object.defineProperty(Intl, "DisplayNames", {
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value,
+    });
+  },
+});
 
 const PLURAL_RULE_LOCALE_LOADERS: Readonly<Record<string, () => void>> = {
   de: () => {

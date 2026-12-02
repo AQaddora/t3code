@@ -56,16 +56,20 @@ describe("intl-polyfills", () => {
     expect(collatorConstructs).toBe(1);
   });
 
-  it("installs DisplayNames and PluralRules directly via polyfill-force with lazy non-English locale data", () => {
+  it("defers DisplayNames until accessed and installs PluralRules directly with lazy non-English locale data", () => {
     const require = NodeModule.createRequire(import.meta.url);
     expect(
       Boolean(require.cache[require.resolve("@formatjs/intl-displaynames/should-polyfill")]),
     ).toBe(false);
     expect(
+      Boolean(require.cache[require.resolve("@formatjs/intl-displaynames/polyfill-force")]),
+    ).toBe(false);
+    expect(
       Boolean(require.cache[require.resolve("@formatjs/intl-pluralrules/should-polyfill")]),
     ).toBe(false);
-    expect((Intl.DisplayNames as { polyfilled?: boolean }).polyfilled).toBe(true);
     expect((Intl.PluralRules as { polyfilled?: boolean }).polyfilled).toBe(true);
+    // First access installs @formatjs/intl-displaynames/polyfill-force + en locale data lazily.
+    expect((Intl.DisplayNames as { polyfilled?: boolean }).polyfilled).toBe(true);
     expect(new Intl.DisplayNames(["en"], { type: "language" }).of("fr")).toBe("French");
 
     // Non-English plural rules load lazily via ensurePluralRulesLocaleData.
