@@ -4,10 +4,11 @@ import { describe, expect, it } from "vite-plus/test";
 
 const MOBILE_ROOT = NodeURL.fileURLToPath(new URL("../../", import.meta.url));
 
-function runMobileNode(script: string): string {
+function runMobileNode(script: string, env?: NodeJS.ProcessEnv): string {
   return NodeChildProcess.execFileSync(process.execPath, ["--input-type=module", "-e", script], {
     cwd: MOBILE_ROOT,
     encoding: "utf8",
+    env: env ? { ...process.env, ...env } : process.env,
   }).trim();
 }
 
@@ -597,6 +598,663 @@ describe("gt-i18n, @generaltranslation/format, gt-react-native, react-core, and 
       enPluralStillLazy: true,
       esRendered: "Configuración",
       esHashMemoized: true,
+    });
+  });
+
+  it("respects _messages preloading and preserves invariant hook order in react-core useGT/useMessages across dev and prod transitions", () => {
+    const devRaw = runMobileNode(
+      `
+      import { createRequire } from "node:module";
+      import path from "node:path";
+      import { pathToFileURL } from "node:url";
+
+      const mobileReq = createRequire(process.cwd() + "/package.json");
+      const gtReq = createRequire(mobileReq.resolve("gt-react-native/package.json"));
+      const React = mobileReq("react");
+      const { createRoot } = mobileReq("react-dom/client");
+      const { JSDOM } = mobileReq("jsdom");
+
+      const dom = new JSDOM("<!doctype html><div id='root'></div>");
+      globalThis.window = dom.window;
+      globalThis.document = dom.window.document;
+      globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+      const reactCoreDir = path.dirname(gtReq.resolve("@generaltranslation/react-core/hooks"));
+      const esmPure = await import(pathToFileURL(path.join(reactCoreDir, "pure.mjs")).href);
+      const esmComponents = await import(pathToFileURL(path.join(reactCoreDir, "components.mjs")).href);
+      const esmHooks = await import(pathToFileURL(path.join(reactCoreDir, "hooks.mjs")).href);
+      const cjsPure = gtReq("@generaltranslation/react-core/pure");
+      const cjsComponents = gtReq("@generaltranslation/react-core/components");
+      const cjsHooks = gtReq("@generaltranslation/react-core/hooks");
+
+      async function verifyRuntime(pureMod, compMod, hookMod) {
+        const { I18nStore, ReactI18nCache, initializeI18nConfig, setI18nStore, setReactI18nCache, msg } = pureMod;
+        const { InternalGTProvider } = compMod;
+        const { useGT, useMessages } = hookMod;
+
+        const baseCfg = {
+          defaultLocale: "en",
+          locales: ["en", "es"],
+          devApiKey: "dev-key",
+          projectId: "proj-id",
+          _disableDevHotReload: true,
+        };
+        if (globalThis.__generaltranslation?.i18n) delete globalThis.__generaltranslation.i18n;
+        if (globalThis.__generaltranslation?.reactCore) delete globalThis.__generaltranslation.reactCore.i18nStore;
+        const cfg = initializeI18nConfig(baseCfg, "SPA");
+        setReactI18nCache(new ReactI18nCache(baseCfg));
+        const store = new I18nStore();
+        setI18nStore(store);
+
+        const translatedLookups = [];
+        const dynamicTranslations = new Map();
+        const origGetSnap = store.getTranslateSnapshot.bind(store);
+        store.getTranslateSnapshot = (lookup, snap) => {
+          const hit = dynamicTranslations.get(lookup.locale + "|" + lookup.message + "|" + (lookup.options?.$context ?? ""));
+          if (hit !== undefined) return hit;
+          return origGetSnap(lookup, snap);
+        };
+        store.translate = async (lookup) => {
+          translatedLookups.push({
+            locale: lookup.locale,
+            message: lookup.message,
+            context: lookup.options?.$context ?? null,
+          });
+        };
+
+        const encodedM = msg("Preload M", { $context: "ctx-m" });
+        const refs = [];
+        const outputs = [];
+        let slot0Mounts = 0;
+        function Probe({ gtMsgs, mMsgs, slot }) {
+          React.useEffect(() => {
+            if (slot === 0) slot0Mounts += 1;
+          }, [slot]);
+          const gt = useGT(gtMsgs);
+          const m = useMessages(mMsgs);
+          refs[slot] = { gt, m };
+          outputs[slot] = {
+            gtText: gt("Preload GT", { $context: "ctx-gt" }),
+            mText: m(encodedM),
+          };
+          return null;
+        }
+
+        const container = document.createElement("div");
+        document.body.appendChild(container);
+        const root = createRoot(container);
+
+        // Render 1: fast path (dev hot reload disabled), no _messages.
+        React.act(() => {
+          root.render(
+            React.createElement(
+              InternalGTProvider,
+              {
+                locale: "en",
+                enableI18n: true,
+                translations: { en: {} },
+                i18nStore: store,
+                setLocale: () => {},
+                setRegion: () => {},
+                setEnableI18n: () => {},
+              },
+              React.createElement(Probe, { slot: 0 }),
+              React.createElement(Probe, { slot: 1 }),
+            ),
+          );
+        });
+        const r1SharedGt = refs[0].gt === refs[1].gt;
+        const r1SharedM = refs[0].m === refs[1].m;
+
+        // Render 2: flip dev hot reload ON and pass _messages to useGT and useMessages on the SAME mounted components.
+        cfg.runtimeConfig._disableDevHotReload = false;
+        const gtPreload = [{ message: "Preload GT", $context: "ctx-gt" }];
+        const mPreload = [{ message: "Preload M", $context: "ctx-m" }];
+        React.act(() => {
+          root.render(
+            React.createElement(
+              InternalGTProvider,
+              {
+                locale: "es",
+                enableI18n: true,
+                translations: { es: {} },
+                i18nStore: store,
+                setLocale: () => {},
+                setRegion: () => {},
+                setEnableI18n: () => {},
+              },
+              React.createElement(Probe, { slot: 0, gtMsgs: gtPreload, mMsgs: mPreload }),
+              React.createElement(Probe, { slot: 1, gtMsgs: gtPreload, mMsgs: mPreload }),
+            ),
+          );
+        });
+        const preloadedGt = translatedLookups.some((l) => l.locale === "es" && l.message === "Preload GT" && l.context === "ctx-gt");
+        const preloadedM = translatedLookups.some((l) => l.locale === "es" && l.message === "Preload M" && l.context === "ctx-m");
+
+        // Emit translation events for preloaded lookups and verify live re-render.
+        dynamicTranslations.set("es|Preload GT|ctx-gt", "Precargar GT");
+        dynamicTranslations.set("es|Preload M|ctx-m", "Precargar M");
+        React.act(() => {
+          store.emitTranslateEvent({
+            locale: "es",
+            message: "Preload GT",
+            options: { $format: "ICU", $locale: "es", $context: "ctx-gt" },
+          });
+          store.emitTranslateEvent({
+            locale: "es",
+            message: "Preload M",
+            options: { $format: "ICU", $locale: "es", $context: "ctx-m" },
+          });
+        });
+        const hotUpdatedGt = outputs[0].gtText;
+        const hotUpdatedM = outputs[0].mText;
+
+        // Render 3: flip dev hot reload back OFF and clear _messages on the SAME mounted components.
+        cfg.runtimeConfig._disableDevHotReload = true;
+        React.act(() => {
+          root.render(
+            React.createElement(
+              InternalGTProvider,
+              {
+                locale: "en",
+                enableI18n: true,
+                translations: { en: {} },
+                i18nStore: store,
+                setLocale: () => {},
+                setRegion: () => {},
+                setEnableI18n: () => {},
+              },
+              React.createElement(Probe, { slot: 0 }),
+              React.createElement(Probe, { slot: 1 }),
+            ),
+          );
+        });
+        const r3SharedGt = refs[0].gt === refs[1].gt;
+        const r3SharedM = refs[0].m === refs[1].m;
+        const singleMountAcrossFastHotFast = slot0Mounts === 1;
+
+        // Render 4: transition context without gt/m -> with gt/m -> without gt/m on one mounted component.
+        const { getGTContext } = hookMod === cjsHooks
+          ? gtReq(path.join(reactCoreDir, "context/context.cjs"))
+          : await import(pathToFileURL(path.join(reactCoreDir, "context/context.mjs")).href);
+        const GTContext = getGTContext();
+        const fastGtRef = refs[0].gt;
+        const fastMRef = refs[0].m;
+        const baseCtx = {
+          translationsSnapshot: { en: {} },
+          dictionariesSnapshot: {},
+          i18nStore: store,
+          locale: "en",
+          enableI18n: true,
+        };
+        let toggleMounts = 0;
+        const toggleSeen = [];
+        function ToggleProbe({ msgs }) {
+          React.useEffect(() => {
+            toggleMounts += 1;
+          }, []);
+          const gt = useGT(msgs);
+          const m = useMessages(msgs);
+          toggleSeen.push({ gt, m, text: gt("Preload GT", { $context: "ctx-gt" }), mText: m(encodedM) });
+          return null;
+        }
+        React.act(() => {
+          root.render(
+            React.createElement(
+              GTContext.Provider,
+              { value: baseCtx },
+              React.createElement(ToggleProbe, { msgs: gtPreload }),
+            ),
+          );
+        });
+        React.act(() => {
+          root.render(
+            React.createElement(
+              GTContext.Provider,
+              { value: { ...baseCtx, gt: fastGtRef, m: fastMRef } },
+              React.createElement(ToggleProbe, { msgs: undefined }),
+            ),
+          );
+        });
+        React.act(() => {
+          root.render(
+            React.createElement(
+              GTContext.Provider,
+              { value: baseCtx },
+              React.createElement(ToggleProbe, { msgs: gtPreload }),
+            ),
+          );
+        });
+        const r4FallbackText = toggleSeen[0].text;
+        const r4SingleMount = toggleMounts === 1 && toggleSeen[1].gt === fastGtRef && toggleSeen[1].m === fastMRef;
+
+        React.act(() => root.unmount());
+        container.remove();
+
+        return {
+          r1SharedGt,
+          r1SharedM,
+          preloadedGt,
+          preloadedM,
+          hotUpdatedGt,
+          hotUpdatedM,
+          r3SharedGt,
+          r3SharedM,
+          singleMountAcrossFastHotFast,
+          r4FallbackText,
+          r4SingleMount,
+        };
+      }
+
+      const cjs = await verifyRuntime(cjsPure, cjsComponents, cjsHooks);
+      const esm = await verifyRuntime(esmPure, esmComponents, esmHooks);
+      console.log(JSON.stringify({ cjs, esm }));
+      `,
+      { NODE_ENV: "development" },
+    );
+
+    const expectedDev = {
+      r1SharedGt: true,
+      r1SharedM: true,
+      preloadedGt: true,
+      preloadedM: true,
+      hotUpdatedGt: "Precargar GT",
+      hotUpdatedM: "Precargar M",
+      r3SharedGt: true,
+      r3SharedM: true,
+      singleMountAcrossFastHotFast: true,
+      r4FallbackText: "Preload GT",
+      r4SingleMount: true,
+    };
+    expect(JSON.parse(devRaw)).toEqual({ cjs: expectedDev, esm: expectedDev });
+
+    const prodRaw = runMobileNode(
+      `
+      import { createRequire } from "node:module";
+      import path from "node:path";
+
+      const mobileReq = createRequire(process.cwd() + "/package.json");
+      const gtReq = createRequire(mobileReq.resolve("gt-react-native/package.json"));
+      const React = mobileReq("react");
+      const { flushSync } = mobileReq("react-dom");
+      const { createRoot } = mobileReq("react-dom/client");
+      const { JSDOM } = mobileReq("jsdom");
+
+      const dom = new JSDOM("<!doctype html><div id='root'></div>");
+      globalThis.window = dom.window;
+      globalThis.document = dom.window.document;
+
+      const reactCoreDir = path.dirname(gtReq.resolve("@generaltranslation/react-core/hooks"));
+      const { I18nStore, ReactI18nCache, initializeI18nConfig, setI18nStore, setReactI18nCache, msg } =
+        gtReq("@generaltranslation/react-core/pure");
+      const { InternalGTProvider } = gtReq("@generaltranslation/react-core/components");
+      const { useGT, useMessages } = gtReq("@generaltranslation/react-core/hooks");
+      const { getGTContext } = gtReq(path.join(reactCoreDir, "context/context.cjs"));
+
+      const cfg = { defaultLocale: "en", locales: ["en", "es"] };
+      initializeI18nConfig(cfg, "SPA");
+      setReactI18nCache(new ReactI18nCache(cfg));
+      const store = new I18nStore();
+      setI18nStore(store);
+
+      const GTContext = getGTContext();
+      const encoded = msg("Hello {name}", { name: "Ada" });
+      let capturedFastGt;
+      let capturedFastM;
+      function CaptureFast() {
+        capturedFastGt = useGT();
+        capturedFastM = useMessages();
+        return null;
+      }
+
+      const root = createRoot(document.getElementById("root"));
+      flushSync(() => {
+        root.render(
+          React.createElement(
+            InternalGTProvider,
+            {
+              locale: "en",
+              enableI18n: true,
+              translations: { en: {} },
+              i18nStore: store,
+              setLocale: () => {},
+              setRegion: () => {},
+              setEnableI18n: () => {},
+            },
+            React.createElement(CaptureFast),
+          ),
+        );
+      });
+
+      let mounts = 0;
+      const seen = [];
+      function Probe({ msgs }) {
+        React.useEffect(() => {
+          mounts += 1;
+        }, []);
+        const gt = useGT(msgs);
+        const m = useMessages(msgs);
+        seen.push({ gt, m, text: gt("Hello {name}", { name: "Ada" }), mText: m(encoded) });
+        return null;
+      }
+
+      const baseCtx = {
+        translationsSnapshot: { en: {} },
+        dictionariesSnapshot: {},
+        i18nStore: store,
+        locale: "en",
+        enableI18n: true,
+      };
+      // Transition same mounted Probe: without gt/m -> with gt/m -> without gt/m in production mode.
+      flushSync(() => {
+        root.render(
+          React.createElement(
+            GTContext.Provider,
+            { value: baseCtx },
+            React.createElement(Probe, { msgs: [{ message: "Hello {name}" }] }),
+          ),
+        );
+      });
+      flushSync(() => {
+        root.render(
+          React.createElement(
+            GTContext.Provider,
+            { value: { ...baseCtx, gt: capturedFastGt, m: capturedFastM } },
+            React.createElement(Probe, { msgs: undefined }),
+          ),
+        );
+      });
+      flushSync(() => {
+        root.render(
+          React.createElement(
+            GTContext.Provider,
+            { value: baseCtx },
+            React.createElement(Probe, { msgs: [{ message: "Hello {name}" }] }),
+          ),
+        );
+      });
+      flushSync(() => root.unmount());
+
+      console.log(JSON.stringify({
+        mounts,
+        renders: seen.length,
+        usedFastOnMiddleRender: seen[1].gt === capturedFastGt && seen[1].m === capturedFastM,
+        allHelloAda: seen.every((s) => s.text === "Hello Ada" && s.mText === "Hello Ada"),
+      }));
+      `,
+      { NODE_ENV: "production" },
+    );
+
+    expect(JSON.parse(prodRaw)).toEqual({
+      mounts: 1,
+      renders: 3,
+      usedFastOnMiddleRender: true,
+      allHelloAda: true,
+    });
+  });
+
+  it("preserves msg()/msgString() === value equality without SHA-256 on English boot, resolves non-English lazily, and bounds cache at 4096", () => {
+    const raw = runMobileNode(`
+      import { createRequire } from "node:module";
+      import path from "node:path";
+      import { pathToFileURL } from "node:url";
+
+      const mobileReq = createRequire(process.cwd() + "/package.json");
+      const gtReq = createRequire(mobileReq.resolve("gt-react-native/package.json"));
+      const gtDistDir = path.dirname(gtReq.resolve("gt-i18n"));
+      const React = mobileReq("react");
+      const { renderToStaticMarkup } = mobileReq("react-dom/server");
+
+      async function verifyEqualityAndBounds(mod, internalMod, stringMod) {
+        const { msg, decodeOptions, mFallback } = mod;
+        const { hashMessage } = internalMod;
+        const { msgString } = stringMod;
+
+        const a1 = msg("Hello {name}", { name: "Ada" });
+        const a2 = msg("Hello {name}", { name: "Ada" });
+        const reordered1 = msg("Hi {a} {b}", { a: "1", b: "2" });
+        const reordered2 = msg("Hi {a} {b}", { b: "2", a: "1" });
+        const numOpt = msg("Count: {n}", { n: 1000 });
+        const strOpt = msg("Count: {n}", { n: "1000" });
+        const icuOpt = msg("Grove", { $context: "theme" });
+        const literalOpt = msgString("Grove", { $context: "theme" });
+        const literalOpt2 = msgString("Grove", { $context: "theme" });
+        const explicitH1 = msg("Settings", { $_hash: "h1" });
+        const explicitH2 = msg("Settings", { $_hash: "h2" });
+        const explicitH1Again = msg("Settings", { $_hash: "h1" });
+
+        // Decode & fallback must NOT trigger lazy $_hash.
+        const decodedA = decodeOptions(a1);
+        const fallbackA = mFallback(a1);
+        const stillLazyBeforeSpanish = typeof Object.getOwnPropertyDescriptor(decodedA, "$_hash")?.get === "function";
+
+        // Materialize $_hash (as Spanish lookup does) and verify repeated msg() still returns exact === token.
+        const expectedHash = hashMessage("Hello {name}", { $format: "ICU" });
+        const resolvedHash = decodedA.$_hash;
+        const memoizedAfterRead =
+          Object.getOwnPropertyDescriptor(decodedA, "$_hash")?.get === undefined &&
+          Object.getOwnPropertyDescriptor(decodedA, "$_hash")?.value === expectedHash;
+        const a3AfterMaterialize = msg("Hello {name}", { name: "Ada" });
+
+        // Fill remaining slots up to 4096 unique lazy entries; verify first 4096 stay lazy & non-evicting,
+        // and entry 4097+ falls back cleanly to standard encodeMsg while preserving ===.
+        const bulkFirst = msg("Bulk 0", { $context: "cap-test" });
+        for (let i = 1; i <= 4100; i++) {
+          msg("Bulk " + i, { $context: "cap-test" });
+        }
+        const bulkFirstAgain = msg("Bulk 0", { $context: "cap-test" });
+        const bulkFirstStillLazy =
+          typeof Object.getOwnPropertyDescriptor(decodeOptions(bulkFirst), "$_hash")?.get === "function";
+        const overflow1 = msg("Bulk overflow", { $context: "cap-test" });
+        const overflow2 = msg("Bulk overflow", { $context: "cap-test" });
+        const overflowTail = overflow1.slice(overflow1.lastIndexOf(":") + 1);
+        const overflowUsedStandardEncodeMsg =
+          !overflowTail.startsWith("\\0t3m") && (overflowTail.startsWith("ey") || overflowTail.startsWith("e3"));
+        const overflowDecoded = decodeOptions(overflow1);
+
+        return {
+          sameValueEqual: a1 === a2,
+          sameAfterMaterialize: a1 === a3AfterMaterialize,
+          reorderedEqual: reordered1 === reordered2,
+          numberAndStringDistinct: numOpt !== strOpt,
+          msgAndMsgStringDistinct: icuOpt !== literalOpt,
+          msgStringEqual: literalOpt === literalOpt2,
+          explicitHashDistinct: explicitH1 !== explicitH2 && explicitH1 === explicitH1Again,
+          fallbackA,
+          stillLazyBeforeSpanish,
+          resolvedHashMatches: resolvedHash === expectedHash && resolvedHash.length > 0,
+          memoizedAfterRead,
+          bulkFirstKeptNonEvicting: bulkFirst === bulkFirstAgain && bulkFirstStillLazy,
+          overflowEqual: overflow1 === overflow2,
+          overflowUsedStandardEncodeMsg,
+          overflowDecodesCleanly: overflowDecoded?.$_source === "Bulk overflow" && overflowDecoded?.$context === "cap-test",
+        };
+      }
+
+      // Verify English InternalGTProvider render keeps $_hash lazy while Spanish resolves & memoizes it
+      // BEFORE filling the 4096 lazy cache cap below.
+      const { I18nStore, ReactI18nCache, initializeI18nConfig, setI18nStore, setReactI18nCache, msg, decodeOptions } =
+        gtReq("@generaltranslation/react-core/pure");
+      const { InternalGTProvider } = gtReq("@generaltranslation/react-core/components");
+      const { useMessages } = gtReq("@generaltranslation/react-core/hooks");
+      const { hashMessage } = gtReq("gt-i18n/internal");
+
+      const cfg = { defaultLocale: "en", locales: ["en", "es"] };
+      initializeI18nConfig(cfg, "SPA");
+      setReactI18nCache(new ReactI18nCache(cfg));
+      const store = new I18nStore();
+      setI18nStore(store);
+
+      const en1 = msg("Hello {name}", { name: "Ada", $context: "greeting" });
+      const en2 = msg("Hello {name}", { name: "Ada", $context: "greeting" });
+      let enOut = "";
+      function EnProbe() {
+        const m = useMessages();
+        enOut = m(en1);
+        return null;
+      }
+      renderToStaticMarkup(
+        React.createElement(
+          InternalGTProvider,
+          {
+            locale: "en",
+            enableI18n: true,
+            translations: { en: {} },
+            i18nStore: store,
+            setLocale: () => {},
+            setRegion: () => {},
+            setEnableI18n: () => {},
+          },
+          React.createElement(EnProbe),
+        ),
+      );
+      const enStillLazyAfterRender = typeof Object.getOwnPropertyDescriptor(decodeOptions(en1), "$_hash")?.get === "function";
+
+      const esHash = hashMessage("Hello {name}", { $format: "ICU", $context: "greeting" });
+      let esOut = "";
+      function EsProbe() {
+        const m = useMessages();
+        esOut = m(en1);
+        return null;
+      }
+      renderToStaticMarkup(
+        React.createElement(
+          InternalGTProvider,
+          {
+            locale: "es",
+            enableI18n: true,
+            translations: { es: { [esHash]: "Hola {name}" } },
+            i18nStore: store,
+            setLocale: () => {},
+            setRegion: () => {},
+            setEnableI18n: () => {},
+          },
+          React.createElement(EsProbe),
+        ),
+      );
+      const esMemoized = Object.getOwnPropertyDescriptor(decodeOptions(en1), "$_hash")?.value === esHash;
+
+      const cjs = await verifyEqualityAndBounds(
+        gtReq("gt-i18n"),
+        gtReq("gt-i18n/internal"),
+        gtReq("gt-i18n/internal/string"),
+      );
+      const esm = await verifyEqualityAndBounds(
+        await import(pathToFileURL(path.join(gtDistDir, "index.mjs")).href),
+        await import(pathToFileURL(path.join(gtDistDir, "internal.mjs")).href),
+        await import(pathToFileURL(path.join(gtDistDir, "internal-string.mjs")).href),
+      );
+
+      console.log(JSON.stringify({
+        cjs,
+        esm,
+        enEqual: en1 === en2,
+        enOut,
+        enStillLazyAfterRender,
+        esOut,
+        esMemoized,
+      }));
+    `);
+
+    const expected = {
+      sameValueEqual: true,
+      sameAfterMaterialize: true,
+      reorderedEqual: true,
+      numberAndStringDistinct: true,
+      msgAndMsgStringDistinct: true,
+      msgStringEqual: true,
+      explicitHashDistinct: true,
+      fallbackA: "Hello Ada",
+      stillLazyBeforeSpanish: true,
+      resolvedHashMatches: true,
+      memoizedAfterRead: true,
+      bulkFirstKeptNonEvicting: true,
+      overflowEqual: true,
+      overflowUsedStandardEncodeMsg: true,
+      overflowDecodesCleanly: true,
+    };
+
+    expect(JSON.parse(raw)).toEqual({
+      cjs: expected,
+      esm: expected,
+      enEqual: true,
+      enOut: "Hello Ada",
+      enStillLazyAfterRender: true,
+      esOut: "Hola Ada",
+      esMemoized: true,
+    });
+  });
+
+  it("routes numeric placeholders through @generaltranslation/format for locale grouping while fast-pathing plain strings (CJS and ESM)", () => {
+    const raw = runMobileNode(`
+      import { createRequire } from "node:module";
+      import path from "node:path";
+      import { pathToFileURL } from "node:url";
+
+      const mobileReq = createRequire(process.cwd() + "/package.json");
+      const gtReq = createRequire(mobileReq.resolve("gt-react-native/package.json"));
+      const gtDistDir = path.dirname(gtReq.resolve("gt-i18n"));
+
+      async function verifyInterpolation(mod, internalMod) {
+        const { gtFallback } = mod;
+        const { initializeI18nConfig, getI18nConfig } = internalMod;
+
+        initializeI18nConfig({ defaultLocale: "en", locales: ["en", "en-US", "de-DE"] });
+        const cfg = getI18nConfig();
+        const origFormat = cfg.formatMessage.bind(cfg);
+        let formatCalls = 0;
+        cfg.formatMessage = (...args) => {
+          formatCalls += 1;
+          return origFormat(...args);
+        };
+
+        const plainStr = gtFallback("Hello {name}", { name: "Ada", $locale: "en-US" });
+        const callsAfterString = formatCalls;
+
+        // Numeric placeholder {n} must NOT hit the string-only fast path: it must route through @generaltranslation/format.
+        const plainNum = gtFallback("Count: {n}", { n: 1000, $locale: "en-US" });
+        const callsAfterPlainNum = formatCalls;
+
+        // Locale-grouped number formatting via @generaltranslation/format / Intl.NumberFormat.
+        const groupedEn = gtFallback("Total: {n, number}", { n: 1000, $locale: "en-US" });
+        const groupedDe = gtFallback("Total: {n, number}", { n: 1000, $locale: "de-DE" });
+        const pluralEn = gtFallback("{n, plural, one {# item} other {# items}}", { n: 1000, $locale: "en-US" });
+        const pluralDe = gtFallback("{n, plural, one {# item} other {# items}}", { n: 1000, $locale: "de-DE" });
+
+        return {
+          plainStr,
+          stringUsedFastPath: callsAfterString === 0,
+          plainNum,
+          numberRoutedThroughFormat: callsAfterPlainNum === 1,
+          groupedEn,
+          groupedDe,
+          pluralEn,
+          pluralDe,
+        };
+      }
+
+      const cjs = await verifyInterpolation(gtReq("gt-i18n"), gtReq("gt-i18n/internal"));
+      const esm = await verifyInterpolation(
+        await import(pathToFileURL(path.join(gtDistDir, "index.mjs")).href),
+        await import(pathToFileURL(path.join(gtDistDir, "internal.mjs")).href),
+      );
+      console.log(JSON.stringify({ cjs, esm }));
+    `);
+
+    const expected = {
+      plainStr: "Hello Ada",
+      stringUsedFastPath: true,
+      plainNum: "Count: 1000",
+      numberRoutedThroughFormat: true,
+      groupedEn: "Total: 1,000",
+      groupedDe: "Total: 1.000",
+      pluralEn: "1,000 items",
+      pluralDe: "1.000 items",
+    };
+
+    expect(JSON.parse(raw)).toEqual({
+      cjs: expected,
+      esm: expected,
     });
   });
 

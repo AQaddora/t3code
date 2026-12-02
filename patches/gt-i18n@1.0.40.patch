@@ -126,10 +126,10 @@ index a37c31e..27cdef7 100644
  //#endregion
  //#region src/translation-functions/msg/decodeMsg.ts
 diff --git a/dist/isEncodedTranslationOptions-CmlRuckr.mjs b/dist/isEncodedTranslationOptions-CmlRuckr.mjs
-index 4907962..ae4d76f 100644
+index 4907962..d25ea1d 100644
 --- a/dist/isEncodedTranslationOptions-CmlRuckr.mjs
 +++ b/dist/isEncodedTranslationOptions-CmlRuckr.mjs
-@@ -5,11 +5,51 @@ import { decode } from "generaltranslation/internal";
+@@ -5,11 +5,146 @@ import { decode } from "generaltranslation/internal";
  * @param encodedMsg The message to decode.
  * @returns The decoded options.
  */
@@ -138,10 +138,105 @@ index 4907962..ae4d76f 100644
 +const MAX_LAZY_ENCODED_OPTIONS = 4096;
 +const decodedOptionsCache = /* @__PURE__ */ new Map();
 +const lazyEncodedOptions = /* @__PURE__ */ new Map();
++const lazyKeyToToken = /* @__PURE__ */ new Map();
 +let nextLazyMsgId = 0;
++function encodeLazyKeyValue(val, depth, seen) {
++	if (typeof val === "string") return `s${val.length}:${val}`;
++	if (typeof val === "number") return `n${Object.is(val, -0) ? "-0" : String(val)};`;
++	if (typeof val === "boolean") return val ? "b1" : "b0";
++	if (val === null) return "z";
++	if (val === void 0) return "u";
++	if (typeof val !== "object" || depth > 8) return null;
++	if (val instanceof Date) {
++		const t = val.getTime();
++		return `d${Number.isNaN(t) ? "NaN" : String(t)};`;
++	}
++	if (seen === void 0) seen = /* @__PURE__ */ new Set();
++	if (seen.has(val)) return null;
++	seen.add(val);
++	let out;
++	if (Array.isArray(val)) {
++		out = `a${val.length}[`;
++		for (let i = 0; i < val.length; i++) {
++			const part = encodeLazyKeyValue(val[i], depth + 1, seen);
++			if (part === null) {
++				seen.delete(val);
++				return null;
++			}
++			out += part;
++		}
++		out += "]";
++	} else {
++		const proto = Object.getPrototypeOf(val);
++		if (proto !== Object.prototype && proto !== null) {
++			seen.delete(val);
++			return null;
++		}
++		const keys = Object.keys(val);
++		if (keys.length > 1) keys.sort();
++		out = `o${keys.length}{`;
++		for (let i = 0; i < keys.length; i++) {
++			const k = keys[i];
++			const desc = Object.getOwnPropertyDescriptor(val, k);
++			if (!desc || typeof desc.get === "function") {
++				seen.delete(val);
++				return null;
++			}
++			const part = encodeLazyKeyValue(desc.value, depth + 1, seen);
++			if (part === null) {
++				seen.delete(val);
++				return null;
++			}
++			out += `k${k.length}:${k}${part}`;
++		}
++		out += "}";
++	}
++	seen.delete(val);
++	return out;
++}
++function buildLazyKey(message, options) {
++	if (typeof message !== "string" || options == null || typeof options !== "object") return null;
++	const hashDesc = Object.getOwnPropertyDescriptor(options, "$_hash");
++	let hashTag;
++	if (hashDesc === void 0) hashTag = "H2";
++	else if (typeof hashDesc.get === "function") hashTag = "H0";
++	else {
++		const hv = encodeLazyKeyValue(hashDesc.value, 0);
++		if (hv === null) return null;
++		hashTag = `H1${hv}`;
++	}
++	const rawKeys = Object.keys(options);
++	const keys = [];
++	for (let i = 0; i < rawKeys.length; i++) {
++		const k = rawKeys[i];
++		if (k !== "$_hash") keys.push(k);
++	}
++	if (keys.length === 2) {
++		if (keys[0] > keys[1]) {
++			const tmp = keys[0];
++			keys[0] = keys[1];
++			keys[1] = tmp;
++		}
++	} else if (keys.length > 2) keys.sort();
++	let key = `s${message.length}:${message}${hashTag}o${keys.length}{`;
++	for (let i = 0; i < keys.length; i++) {
++		const k = keys[i];
++		const desc = Object.getOwnPropertyDescriptor(options, k);
++		if (!desc || typeof desc.get === "function") return null;
++		const part = encodeLazyKeyValue(desc.value, 0);
++		if (part === null) return null;
++		key += `k${k.length}:${k}${part}`;
++	}
++	return `${key}}`;
++}
 +function registerLazyEncodedOptions(message, options) {
++	const key = buildLazyKey(message, options);
++	if (key === null) return null;
++	const existing = lazyKeyToToken.get(key);
++	if (existing !== void 0) return existing;
 +	if (lazyEncodedOptions.size >= MAX_LAZY_ENCODED_OPTIONS) return null;
 +	const encoded = `${message}:\0t3m${++nextLazyMsgId}`;
++	lazyKeyToToken.set(key, encoded);
 +	lazyEncodedOptions.set(encoded, options);
 +	return encoded;
 +}
@@ -184,7 +279,7 @@ index 4907962..ae4d76f 100644
  	} catch {
  		return null;
  	}
-@@ -21,9 +61,12 @@ function decodeOptions(encodedMsg) {
+@@ -21,9 +156,12 @@ function decodeOptions(encodedMsg) {
  * These required options are added by msg() during the encoding process.
  */
  function isEncodedTranslationOptions(decodedOptions) {
@@ -201,10 +296,10 @@ index 4907962..ae4d76f 100644
  //# sourceMappingURL=isEncodedTranslationOptions-CmlRuckr.mjs.map
 \ No newline at end of file
 diff --git a/dist/isEncodedTranslationOptions-ab8RTutO.cjs b/dist/isEncodedTranslationOptions-ab8RTutO.cjs
-index b13c6b0..2ade91d 100644
+index b13c6b0..2d6b1d6 100644
 --- a/dist/isEncodedTranslationOptions-ab8RTutO.cjs
 +++ b/dist/isEncodedTranslationOptions-ab8RTutO.cjs
-@@ -5,11 +5,51 @@ let generaltranslation_internal = require("generaltranslation/internal");
+@@ -5,11 +5,146 @@ let generaltranslation_internal = require("generaltranslation/internal");
  * @param encodedMsg The message to decode.
  * @returns The decoded options.
  */
@@ -213,10 +308,105 @@ index b13c6b0..2ade91d 100644
 +const MAX_LAZY_ENCODED_OPTIONS = 4096;
 +const decodedOptionsCache = /* @__PURE__ */ new Map();
 +const lazyEncodedOptions = /* @__PURE__ */ new Map();
++const lazyKeyToToken = /* @__PURE__ */ new Map();
 +let nextLazyMsgId = 0;
++function encodeLazyKeyValue(val, depth, seen) {
++	if (typeof val === "string") return `s${val.length}:${val}`;
++	if (typeof val === "number") return `n${Object.is(val, -0) ? "-0" : String(val)};`;
++	if (typeof val === "boolean") return val ? "b1" : "b0";
++	if (val === null) return "z";
++	if (val === void 0) return "u";
++	if (typeof val !== "object" || depth > 8) return null;
++	if (val instanceof Date) {
++		const t = val.getTime();
++		return `d${Number.isNaN(t) ? "NaN" : String(t)};`;
++	}
++	if (seen === void 0) seen = /* @__PURE__ */ new Set();
++	if (seen.has(val)) return null;
++	seen.add(val);
++	let out;
++	if (Array.isArray(val)) {
++		out = `a${val.length}[`;
++		for (let i = 0; i < val.length; i++) {
++			const part = encodeLazyKeyValue(val[i], depth + 1, seen);
++			if (part === null) {
++				seen.delete(val);
++				return null;
++			}
++			out += part;
++		}
++		out += "]";
++	} else {
++		const proto = Object.getPrototypeOf(val);
++		if (proto !== Object.prototype && proto !== null) {
++			seen.delete(val);
++			return null;
++		}
++		const keys = Object.keys(val);
++		if (keys.length > 1) keys.sort();
++		out = `o${keys.length}{`;
++		for (let i = 0; i < keys.length; i++) {
++			const k = keys[i];
++			const desc = Object.getOwnPropertyDescriptor(val, k);
++			if (!desc || typeof desc.get === "function") {
++				seen.delete(val);
++				return null;
++			}
++			const part = encodeLazyKeyValue(desc.value, depth + 1, seen);
++			if (part === null) {
++				seen.delete(val);
++				return null;
++			}
++			out += `k${k.length}:${k}${part}`;
++		}
++		out += "}";
++	}
++	seen.delete(val);
++	return out;
++}
++function buildLazyKey(message, options) {
++	if (typeof message !== "string" || options == null || typeof options !== "object") return null;
++	const hashDesc = Object.getOwnPropertyDescriptor(options, "$_hash");
++	let hashTag;
++	if (hashDesc === void 0) hashTag = "H2";
++	else if (typeof hashDesc.get === "function") hashTag = "H0";
++	else {
++		const hv = encodeLazyKeyValue(hashDesc.value, 0);
++		if (hv === null) return null;
++		hashTag = `H1${hv}`;
++	}
++	const rawKeys = Object.keys(options);
++	const keys = [];
++	for (let i = 0; i < rawKeys.length; i++) {
++		const k = rawKeys[i];
++		if (k !== "$_hash") keys.push(k);
++	}
++	if (keys.length === 2) {
++		if (keys[0] > keys[1]) {
++			const tmp = keys[0];
++			keys[0] = keys[1];
++			keys[1] = tmp;
++		}
++	} else if (keys.length > 2) keys.sort();
++	let key = `s${message.length}:${message}${hashTag}o${keys.length}{`;
++	for (let i = 0; i < keys.length; i++) {
++		const k = keys[i];
++		const desc = Object.getOwnPropertyDescriptor(options, k);
++		if (!desc || typeof desc.get === "function") return null;
++		const part = encodeLazyKeyValue(desc.value, 0);
++		if (part === null) return null;
++		key += `k${k.length}:${k}${part}`;
++	}
++	return `${key}}`;
++}
 +function registerLazyEncodedOptions(message, options) {
++	const key = buildLazyKey(message, options);
++	if (key === null) return null;
++	const existing = lazyKeyToToken.get(key);
++	if (existing !== void 0) return existing;
 +	if (lazyEncodedOptions.size >= MAX_LAZY_ENCODED_OPTIONS) return null;
 +	const encoded = `${message}:\0t3m${++nextLazyMsgId}`;
++	lazyKeyToToken.set(key, encoded);
 +	lazyEncodedOptions.set(encoded, options);
 +	return encoded;
 +}
@@ -259,7 +449,7 @@ index b13c6b0..2ade91d 100644
  	} catch {
  		return null;
  	}
-@@ -21,9 +61,18 @@ function decodeOptions(encodedMsg) {
+@@ -21,9 +156,18 @@ function decodeOptions(encodedMsg) {
  * These required options are added by msg() during the encoding process.
  */
  function isEncodedTranslationOptions(decodedOptions) {
@@ -279,7 +469,7 @@ index b13c6b0..2ade91d 100644
  Object.defineProperty(exports, "decodeOptions", {
  	enumerable: true,
  	get: function() {
-@@ -36,5 +85,11 @@ Object.defineProperty(exports, "isEncodedTranslationOptions", {
+@@ -36,5 +180,11 @@ Object.defineProperty(exports, "isEncodedTranslationOptions", {
  		return isEncodedTranslationOptions;
  	}
  });
@@ -487,7 +677,7 @@ index 7101eeb..60edcd1 100644
  	enumerable: true,
  	get: function() {
 diff --git a/dist/versionId-BDwkPmu8.mjs b/dist/versionId-BDwkPmu8.mjs
-index 48cc268..33b1c0b 100644
+index 48cc268..17464b0 100644
 --- a/dist/versionId-BDwkPmu8.mjs
 +++ b/dist/versionId-BDwkPmu8.mjs
 @@ -359,7 +359,21 @@ function initializeI18nConfig(params = {}) {
@@ -513,7 +703,7 @@ index 48cc268..33b1c0b 100644
  }
  //#endregion
  //#region src/translation-functions/utils/messages.ts
-@@ -398,9 +412,32 @@ function formatMessage$1(encodedMsg, variables, locales, dataFormat) {
+@@ -398,9 +412,30 @@ function formatMessage$1(encodedMsg, variables, locales, dataFormat) {
  * @param {TranslationOptions} options - The options to interpolate.
  * @returns {string} - The interpolated message.
  */
@@ -535,8 +725,6 @@ index 48cc268..33b1c0b 100644
 +				}
 +				const val = options[key];
 +				if (typeof val === "string") return val;
-+				if (typeof val === "number") return String(val);
-+				if (val == null) return "";
 +				needsFullParser = true;
 +				return "";
 +			});
@@ -546,7 +734,7 @@ index 48cc268..33b1c0b 100644
  	const variables = extractVariables(options);
  	try {
  		const declaredVars = extractVars(source || "");
-@@ -411,10 +448,11 @@ function interpolateIcuMessage(encodedMsg, options) {
+@@ -411,10 +446,11 @@ function interpolateIcuMessage(encodedMsg, options) {
  		}, options.$locale, options.$format), { maxChars: options.$maxChars });
  	} catch {
  		logger_default.warn(createInterpolationFailureMessage(encodedMsg));
@@ -562,7 +750,7 @@ index 48cc268..33b1c0b 100644
  		return formatCutoff(encodedMsg, { maxChars: options.$maxChars });
  	}
  }
-@@ -435,10 +473,11 @@ function interpolateStringMessage(encodedMsg, options) {
+@@ -435,10 +471,11 @@ function interpolateStringMessage(encodedMsg, options) {
  * Interpolation router function for all {@link StringFormat} types
  */
  function interpolateMessage({ source, target, options, sourceLocale }) {
@@ -578,7 +766,7 @@ index 48cc268..33b1c0b 100644
  	return routeInterpolation(source, getSourceOptions(options, sourceLocale));
  }
  /**
-@@ -453,11 +492,10 @@ function routeInterpolation(content, options) {
+@@ -453,11 +490,10 @@ function routeInterpolation(content, options) {
  	}
  }
  function getSourceOptions(options, sourceLocale) {
@@ -594,7 +782,7 @@ index 48cc268..33b1c0b 100644
  }
  //#endregion
  //#region src/translation-functions/internal/helpers.ts
-@@ -530,11 +568,10 @@ async function prefetchStringContentWithRuntimeFallback(locale, content, options
+@@ -530,11 +566,10 @@ async function prefetchStringContentWithRuntimeFallback(locale, content, options
  * Add the default format to caller-provided lookup options.
  */
  function createLookupOptions(locale, options, defaultFormat) {
@@ -610,7 +798,7 @@ index 48cc268..33b1c0b 100644
  }
  //#endregion
  //#region src/condition-store/createConditionStoreSingleton.ts
-@@ -637,16 +674,23 @@ function resolveCanonicalLocale$1(locale) {
+@@ -637,16 +672,23 @@ function resolveCanonicalLocale$1(locale) {
  /**
  * Hash a message string
  */
@@ -636,7 +824,7 @@ index 48cc268..33b1c0b 100644
  //#endregion
  //#region src/helpers/versionId.ts
 diff --git a/dist/versionId-WIgaTRdx.cjs b/dist/versionId-WIgaTRdx.cjs
-index 6626b29..ff671ad 100644
+index 6626b29..fe7dd89 100644
 --- a/dist/versionId-WIgaTRdx.cjs
 +++ b/dist/versionId-WIgaTRdx.cjs
 @@ -359,7 +359,21 @@ function initializeI18nConfig(params = {}) {
@@ -662,7 +850,7 @@ index 6626b29..ff671ad 100644
  }
  //#endregion
  //#region src/translation-functions/utils/messages.ts
-@@ -398,9 +412,32 @@ function formatMessage(encodedMsg, variables, locales, dataFormat) {
+@@ -398,9 +412,30 @@ function formatMessage(encodedMsg, variables, locales, dataFormat) {
  * @param {TranslationOptions} options - The options to interpolate.
  * @returns {string} - The interpolated message.
  */
@@ -684,8 +872,6 @@ index 6626b29..ff671ad 100644
 +				}
 +				const val = options[key];
 +				if (typeof val === "string") return val;
-+				if (typeof val === "number") return String(val);
-+				if (val == null) return "";
 +				needsFullParser = true;
 +				return "";
 +			});
@@ -695,7 +881,7 @@ index 6626b29..ff671ad 100644
  	const variables = extractVariables(options);
  	try {
  		const declaredVars = (0, generaltranslation_internal.extractVars)(source || "");
-@@ -411,10 +448,11 @@ function interpolateIcuMessage(encodedMsg, options) {
+@@ -411,10 +446,11 @@ function interpolateIcuMessage(encodedMsg, options) {
  		}, options.$locale, options.$format), { maxChars: options.$maxChars });
  	} catch {
  		logger_default.warn(createInterpolationFailureMessage(encodedMsg));
@@ -711,7 +897,7 @@ index 6626b29..ff671ad 100644
  		return (0, _generaltranslation_format.formatCutoff)(encodedMsg, { maxChars: options.$maxChars });
  	}
  }
-@@ -435,10 +473,11 @@ function interpolateStringMessage(encodedMsg, options) {
+@@ -435,10 +471,11 @@ function interpolateStringMessage(encodedMsg, options) {
  * Interpolation router function for all {@link StringFormat} types
  */
  function interpolateMessage({ source, target, options, sourceLocale }) {
@@ -727,7 +913,7 @@ index 6626b29..ff671ad 100644
  	return routeInterpolation(source, getSourceOptions(options, sourceLocale));
  }
  /**
-@@ -453,11 +492,10 @@ function routeInterpolation(content, options) {
+@@ -453,11 +490,10 @@ function routeInterpolation(content, options) {
  	}
  }
  function getSourceOptions(options, sourceLocale) {
@@ -743,7 +929,7 @@ index 6626b29..ff671ad 100644
  }
  //#endregion
  //#region src/translation-functions/internal/helpers.ts
-@@ -530,11 +568,10 @@ async function prefetchStringContentWithRuntimeFallback(locale, content, options
+@@ -530,11 +566,10 @@ async function prefetchStringContentWithRuntimeFallback(locale, content, options
  * Add the default format to caller-provided lookup options.
  */
  function createLookupOptions(locale, options, defaultFormat) {
@@ -759,7 +945,7 @@ index 6626b29..ff671ad 100644
  }
  //#endregion
  //#region src/condition-store/createConditionStoreSingleton.ts
-@@ -637,16 +674,23 @@ function resolveCanonicalLocale(locale) {
+@@ -637,16 +672,23 @@ function resolveCanonicalLocale(locale) {
  /**
  * Hash a message string
  */
