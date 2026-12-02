@@ -34,9 +34,41 @@ interface Feed {
 interface Atom {
   readonly _atom: true;
 }
+interface ObservedRegistry {
+  readonly getNodes: () => ReadonlyMap<unknown, unknown>;
+}
 
 // Every root React has committed; LogBox and other overlays commit their own.
 const roots = new Set<{ current: Fiber }>();
+
+// Set once the timeline exists; the commit hook is defined above it.
+let timelineMark: ((name: string) => void) | null = null;
+// Captured passively from RegistryContext.Provider or perfProbe.registerRegistry so startup never requires app modules.
+let observedRegistry: ObservedRegistry | null = null;
+
+function isAtomRegistry(value: unknown): value is ObservedRegistry {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { getNodes?: unknown }).getNodes === "function" &&
+    typeof (value as { get?: unknown }).get === "function" &&
+    typeof (value as { mount?: unknown }).mount === "function"
+  );
+}
+
+function discoverRegistry(fiber: Fiber | null): ObservedRegistry | null {
+  let node = fiber;
+  while (node) {
+    const value = node.memoizedProps?.value;
+    if (isAtomRegistry(value)) return value;
+    if (node.child) {
+      const found = discoverRegistry(node.child);
+      if (found) return found;
+    }
+    node = node.sibling;
+  }
+  return null;
+}
 
 function installCommitHook() {
   const hook = (globalThis as { __REACT_DEVTOOLS_GLOBAL_HOOK__?: DevToolsHook })
@@ -50,6 +82,8 @@ function installCommitHook() {
   const original = hook.onCommitFiberRoot.bind(hook);
   hook.onCommitFiberRoot = (id, next, ...rest) => {
     roots.add(next);
+    if (observedRegistry === null) observedRegistry = discoverRegistry(next.current);
+    timelineMark?.("commit");
     // Development builds time each commit's render work on the root fiber.
     if (perf) perf.commits.push({ at: performance.now(), ms: next.current.actualDuration ?? 0 });
     return original(id, next, ...rest);
@@ -67,6 +101,175 @@ interface PerfWindow {
 let perf: PerfWindow | null = null;
 const perfInput = (kind: string) => perf?.inputs.push({ kind, at: performance.now() });
 
+/**
+ * What happened since the process started: app marks, app state changes, and each change of
+ * mounted environment/thread sync atoms. mobile:metrics' reopen cases read it without triggering
+ * eager module loads on frame 1.
+ */
+const bootId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+const timeline: Array<{ readonly at: number; readonly mark: string }> = [];
+const TIMELINE_LIMIT = 4_000;
+const TIMELINE_TRIM = 500;
+// Where a launch is judged, the timeline also says what Hermes's collections cost up to there.
+const GC_MARKS = new Set(["splash-hidden", "home-rows-committed", "home-rows-loaded"]);
+const pushMark = (name: string) => {
+  if (timeline.length >= TIMELINE_LIMIT) {
+    // Keep index 0 (`js-start`) pinned while bounding long sessions before warm-reopen cases.
+    timeline.splice(1, TIMELINE_TRIM);
+  }
+  timeline.push({ at: performance.now(), mark: name });
+};
+const mark = (name: string) => {
+  pushMark(name);
+  if (!GC_MARKS.has(name)) return;
+  const hermes = (
+    globalThis as {
+      HermesInternal?: {
+        getInstrumentedStats?: () => Record<string, number>;
+        ttiReached?: unknown;
+      };
+    }
+  ).HermesInternal;
+  const stats = hermes?.getInstrumentedStats?.();
+  if (!stats) return;
+  pushMark(
+    `gc:${stats.js_numGCs}:${Math.round((stats.js_gcTime ?? 0) * 1000)}ms:heap${Math.round((stats.js_heapSize ?? 0) / 1048576)}mb:alloc${Math.round((stats.js_totalAllocatedBytes ?? 0) / 1048576)}mb:tti-${typeof hermes?.ttiReached}`,
+  );
+};
+mark("js-start");
+timelineMark = mark;
+
+const lastSync = new Map<string, string>();
+function markChange(key: string, value: string) {
+  if (lastSync.get(key) === value) return;
+  lastSync.set(key, value);
+  mark(`${key}:${value}`);
+}
+
+function atomLabel(key: unknown): string {
+  if (typeof key !== "object" || key === null) return "";
+  const label = (key as { readonly label?: readonly [string, ...unknown[]] | string }).label;
+  if (Array.isArray(label)) return String(label[0]);
+  return typeof label === "string" ? label : "";
+}
+
+let cachedCatalogKey: unknown = null;
+let cachedCatalogVal: unknown = null;
+let cachedCatalogReady = false;
+const enabledEnvIds = new Set<string>();
+
+function updateCatalogCache(val: unknown) {
+  if (val === cachedCatalogVal) return;
+  cachedCatalogVal = val;
+  cachedCatalogReady = false;
+  enabledEnvIds.clear();
+  const catalog = val as
+    | {
+        readonly isReady?: boolean;
+        readonly entries?: ReadonlyMap<
+          string,
+          { readonly enabled?: boolean; readonly unsupportedReason?: unknown }
+        >;
+      }
+    | null
+    | undefined;
+  if (!catalog?.isReady || !(catalog.entries instanceof Map)) return;
+  cachedCatalogReady = true;
+  for (const [envId, entry] of catalog.entries) {
+    if (entry?.enabled && entry.unsupportedReason === undefined) enabledEnvIds.add(envId);
+  }
+}
+
+/**
+ * Observes already-mounted sync atoms directly from the registry's node map so sampling never
+ * calls `require()` on app modules or mounts atoms the app has not yet touched.
+ */
+function sampleSync() {
+  requestAnimationFrame(sampleSync);
+  if (observedRegistry === null) return;
+  const nodes = observedRegistry.getNodes();
+  if (cachedCatalogKey !== null) {
+    const cachedNode = nodes.get(cachedCatalogKey) as { readonly _value?: unknown } | undefined;
+    if (cachedNode !== undefined) updateCatalogCache(cachedNode._value);
+    else cachedCatalogKey = null;
+  }
+  for (const [key, rawNode] of nodes) {
+    const label = atomLabel(key);
+    if (!label) continue;
+    const val = (rawNode as { readonly _value?: unknown } | undefined)?._value;
+    if (label === "environment-catalog-value") {
+      cachedCatalogKey = key;
+      updateCatalogCache(val);
+      continue;
+    }
+    if (label.startsWith("environment-presentation:")) {
+      const envId = label.slice("environment-presentation:".length);
+      if (cachedCatalogReady && !enabledEnvIds.has(envId)) continue;
+      const phase = (
+        val as { readonly connection?: { readonly phase?: string } } | null | undefined
+      )?.connection?.phase;
+      markChange(`connection:${envId}`, phase ?? "none");
+      continue;
+    }
+    if (label.startsWith("environment-shell-state-value:")) {
+      const envId = label.slice("environment-shell-state-value:".length);
+      if (cachedCatalogReady && !enabledEnvIds.has(envId)) continue;
+      const status = (val as { readonly status?: unknown } | null | undefined)?.status;
+      if (typeof status === "string") markChange(`shell:${envId}`, status);
+      continue;
+    }
+    if (label.startsWith("environment-shell-status:")) {
+      const envId = label.slice("environment-shell-status:".length);
+      if (cachedCatalogReady && !enabledEnvIds.has(envId)) continue;
+      if (!lastSync.has(`shell:${envId}`) && typeof val === "string") {
+        markChange(`shell:${envId}`, val);
+      }
+      continue;
+    }
+    if (label.startsWith("environment-thread-state:")) {
+      const rest = label.slice("environment-thread-state:".length);
+      const sep = rest.indexOf("\u0000");
+      const threadId = sep >= 0 ? rest.slice(sep + 1) : rest;
+      if (!threadId) continue;
+      const thread = (
+        val as
+          | {
+              readonly value?: {
+                readonly status?: string;
+                readonly data?: {
+                  readonly value?: { readonly messages?: ReadonlyArray<unknown> };
+                };
+              };
+            }
+          | null
+          | undefined
+      )?.value;
+      if (!thread) continue;
+      markChange(
+        `thread:${threadId}`,
+        `${thread.status ?? "none"}:${thread.data?.value?.messages?.length ?? 0}`,
+      );
+    }
+  }
+}
+
+// Marks each stretch where the JS thread held a frame longer than 50 ms.
+let lastJsFrame = 0;
+function watchJsGaps(time: number) {
+  if (lastJsFrame !== 0 && time - lastJsFrame > 50)
+    mark(`js-gap:${Math.round(time - lastJsFrame)}`);
+  lastJsFrame = time;
+  requestAnimationFrame(watchJsGaps);
+}
+requestAnimationFrame(watchJsGaps);
+
+function startTimeline() {
+  const { AppState } = require("react-native") as typeof import("react-native");
+  AppState.addEventListener("change", (state) => mark(`app:${state}`));
+  requestAnimationFrame(sampleSync);
+}
+setTimeout(startTimeline, 0);
+
 // The app's input points (see perf-probe-hooks.ts); they record only inside a window.
 Object.assign(globalThis, {
   __t3PerfProbe: {
@@ -80,7 +283,13 @@ Object.assign(globalThis, {
       window.inputs.push({ kind: "key", at });
       requestAnimationFrame(() => window.keys.push(performance.now() - at));
     },
+    mark,
+    markChange,
+    registerRegistry: (registry: ObservedRegistry) => {
+      observedRegistry = registry;
+    },
     contentShown: (thread: string) => {
+      requestAnimationFrame(() => mark(`content:${thread}`));
       const window = perf;
       if (!window) return;
       const entry = { thread, at: performance.now(), frameAt: null as number | null };
@@ -329,6 +538,25 @@ Object.assign(globalThis, {
       return true;
     },
     state: () => JSON.stringify(snapshot()),
+    /** The marks since the process started, on the clock of `nativeStart` (React Native's launch). */
+    timeline() {
+      const startup = (
+        performance as {
+          rnStartupTiming?: {
+            startTime?: number | null;
+            executeJavaScriptBundleEntryPointStart?: number | null;
+          };
+        }
+      ).rnStartupTiming;
+      return JSON.stringify({
+        bootId,
+        nativeStart: startup?.startTime ?? null,
+        bundleStart: startup?.executeJavaScriptBundleEntryPointStart ?? null,
+        now: performance.now(),
+        sync: Object.fromEntries(lastSync),
+        marks: timeline,
+      });
+    },
     /** Removes these saved environments (and their cached threads) through the app's own command. */
     async forgetEnvironments(ids: ReadonlyArray<string>) {
       const { runAtomCommand } = require("@t3tools/client-runtime/state/runtime") as {
