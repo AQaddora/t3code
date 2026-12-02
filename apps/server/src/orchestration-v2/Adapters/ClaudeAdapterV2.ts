@@ -14889,7 +14889,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     message.type === "system" &&
                     message.subtype === "init" &&
                     message.session_id.length > 0 &&
-                    message.session_id !== context.nativeThreadId
+                    message.session_id !== context.nativeThreadId &&
+                    !context.stopping
                   ) {
                     adoptedSessionId = message.session_id;
                     clearedNativeSessions.set(context.nativeThreadId, message.session_id);
@@ -15148,6 +15149,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       Effect.provideService(Path.Path, path),
                     );
             const querySession = yield* openQuery(turnInput, requestedNativeThreadId, queryPolicy);
+            const reusedLiveQuery = liveBeforeTurn !== null && querySession === liveBeforeTurn;
             nativeThreadId = querySession.nativeThreadId;
             if (nativeThreadId !== initialNativeThreadId) {
               const budget = pdfBudgets.get(initialNativeThreadId);
@@ -15433,6 +15435,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 if (wakeAbsorbed || (hasOpaqueTaskNotification && !context.nativeWakeStarted)) {
                   const completedAt = yield* DateTime.now;
                   yield* finalizeActiveTurn({ context, status: "completed", completedAt });
+                  if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
+                } else if (!reusedLiveQuery && context.nativeWakeStarted && !turnInput.resume) {
+                  // The process that started this partial wake already exited or was replaced;
+                  // a fresh idle query will never emit its missing result frame.
+                  const completedAt = yield* DateTime.now;
+                  yield* finalizeActiveTurn({ context, status: "interrupted", completedAt });
                   if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
                 } else if (!context.nativeWakeStarted && !turnInput.resume) {
                   yield* Effect.sleep(CLAUDE_WAKE_TURN_START_DEADLINE).pipe(
