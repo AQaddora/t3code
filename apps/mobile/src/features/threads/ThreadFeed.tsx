@@ -166,7 +166,10 @@ import {
 import { Image as ExpoImage } from "expo-image";
 import { useResolveClassNames } from "uniwind";
 import { useReduceMotionEnabled } from "../../lib/appState";
-import { useFilePreviewGallery, FilePreviewGallery } from "../../components/ui/FilePreviewGallery";
+import {
+  FilePreviewGalleryProvider,
+  useFilePreviewGallery,
+} from "../../components/ui/FilePreviewGallery";
 import { assetImageSource } from "../../lib/assetImageSource";
 import {
   filePreviewSourceIdentifier,
@@ -292,6 +295,7 @@ import {
   estimateThreadFeedEntrySize,
   resolveThreadFeedFixedItemSize,
 } from "./thread-feed-item-size";
+import { markLaunchNonHomeRoutePainted } from "../home/home-launch-splash";
 import { markThreadFeedLanded } from "./thread-feed-landing";
 import { getCachedThreadRowHeight, recordThreadRowHeight } from "./thread-row-height-cache";
 import { htmlRenderFrameHeight } from "@t3tools/shared/htmlRender";
@@ -2548,12 +2552,13 @@ function renderFeedEntry(
         (foldRowId !== null ||
           presentation.text.trim().length > 0 ||
           visibleAttachments.length + pendingBubbleAttachments.length > 0);
-      return (
-        <Animated.View
-          // A prompt sits close to its own response; the answer's margin separates turns.
-          className={cn("items-end", props.userMessageGrouping.groupedWithNext ? "mb-1" : "mb-2")}
-          {...(enterAnimated ? { entering: FadeInDown.duration(220) } : {})}
-        >
+      // A prompt sits close to its own response; the answer's margin separates turns.
+      const userRowClassName = cn(
+        "items-end",
+        props.userMessageGrouping.groupedWithNext ? "mb-1" : "mb-2",
+      );
+      const userRowContent = (
+        <>
           {presentation.attribution === "t3code" ? (
             <Text className="mb-1 pr-1 font-t3-medium text-2xs text-foreground-muted opacity-60">
               {m(msg("Sent by T3 Code"))}
@@ -2816,7 +2821,14 @@ function renderFeedEntry(
               ) : null}
             </View>
           ) : null}
+        </>
+      );
+      return enterAnimated ? (
+        <Animated.View className={userRowClassName} entering={FadeInDown.duration(220)}>
+          {userRowContent}
         </Animated.View>
+      ) : (
+        <View className={userRowClassName}>{userRowContent}</View>
       );
     }
 
@@ -2825,16 +2837,14 @@ function renderFeedEntry(
     }
 
     const enterAnimated = isFreshTimestamp(message.createdAt);
-    return (
-      <Animated.View
-        className={cn(
-          showAssistantMeta && !(message.runId && props.failedRunIds.has(message.runId))
-            ? "mb-5 px-1"
-            : "mb-1 px-1",
-          hasWideBlock && "w-full",
-        )}
-        {...(enterAnimated ? { entering: FadeIn.duration(220) } : {})}
-      >
+    const assistantRowClassName = cn(
+      showAssistantMeta && !(message.runId && props.failedRunIds.has(message.runId))
+        ? "mb-5 px-1"
+        : "mb-1 px-1",
+      hasWideBlock && "w-full",
+    );
+    const assistantRowContent = (
+      <>
         {renderedText.trim().length > 0 ? (
           <MarkdownImageAvailableWidthContext value={props.markdownContentWidth}>
             <AssistantMarkdownContent
@@ -2887,7 +2897,14 @@ function renderFeedEntry(
             </Text>
           </View>
         ) : null}
+      </>
+    );
+    return enterAnimated ? (
+      <Animated.View className={assistantRowClassName} entering={FadeIn.duration(220)}>
+        {assistantRowContent}
       </Animated.View>
+    ) : (
+      <View className={assistantRowClassName}>{assistantRowContent}</View>
     );
   }
 
@@ -3205,11 +3222,27 @@ function DisclosureRow(props: {
   layout: DisclosureLayout | null;
   children: ReactNode;
 }) {
+  if (props.layout === null) {
+    return <View collapsable={false}>{props.children}</View>;
+  }
+  return (
+    <AnimatedDisclosureRow itemKey={props.itemKey} index={props.index} layout={props.layout}>
+      {props.children}
+    </AnimatedDisclosureRow>
+  );
+}
+
+function AnimatedDisclosureRow(props: {
+  itemKey: string;
+  index: number;
+  layout: DisclosureLayout;
+  children: ReactNode;
+}) {
   const { itemKey, layout } = props;
-  const previous = layout?.positions.get(itemKey);
+  const previous = layout.positions.get(itemKey);
   const subscribe = useCallback(
     (notify: () => void) => {
-      if (!layout || layout.playing || previous === undefined) return unsubscribeNothing;
+      if (layout.playing || previous === undefined) return unsubscribeNothing;
       const state = layout.list.getState();
       const stops = [
         state.listenToPosition(itemKey, notify),
@@ -3227,7 +3260,7 @@ function DisclosureRow(props: {
   // while the feed sits at the bottom (end follow, or a collapse that clamps the scroll),
   // otherwise the anchored disclosure row.
   const getOffset = () => {
-    if (!layout || layout.playing || previous === undefined) return 0;
+    if (layout.playing || previous === undefined) return 0;
     const state = layout.list.getState();
     const position = state.positionAtIndex(props.index);
     if (position === undefined) return 0;
@@ -3240,24 +3273,18 @@ function DisclosureRow(props: {
     return anchor === undefined ? 0 : previous - (position - anchor);
   };
   const offset = useSyncExternalStore(subscribe, getOffset, getOffset);
-  const entering = !!layout && previous === undefined;
+  const entering = previous === undefined;
   return (
     <Animated.View
       collapsable={false}
-      style={
-        layout
-          ? {
-              opacity: entering && !layout.playing ? 0 : 1,
-              transform: [{ translateY: offset }],
-              transitionProperty: layout?.playing ? (entering ? "opacity" : "transform") : "none",
-              transitionDuration: entering
-                ? DISCLOSURE_DETAIL_FADE_MS
-                : THREAD_DISCLOSURE_TRANSITION_MS,
-              transitionDelay: entering ? DISCLOSURE_DETAIL_DELAY_MS : 0,
-              transitionTimingFunction: "ease-out",
-            }
-          : undefined
-      }
+      style={{
+        opacity: entering && !layout.playing ? 0 : 1,
+        transform: [{ translateY: offset }],
+        transitionProperty: layout.playing ? (entering ? "opacity" : "transform") : "none",
+        transitionDuration: entering ? DISCLOSURE_DETAIL_FADE_MS : THREAD_DISCLOSURE_TRANSITION_MS,
+        transitionDelay: entering ? DISCLOSURE_DETAIL_DELAY_MS : 0,
+        transitionTimingFunction: "ease-out",
+      }}
     >
       {props.children}
     </Animated.View>
@@ -3967,14 +3994,17 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     (props.feed.length > 0 && !settling) ||
     (props.feed.length === 0 && props.contentPresentation.kind === "ready") ||
     props.contentPresentation.kind === "unavailable";
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies deferred workspace and thread subscribers once the feed has landed on screen
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- notifies deferred workspace, launch splash, and thread subscribers once the feed has landed on screen
   useEffect(() => {
-    if (feedHasLanded) markThreadFeedLanded(feedThreadKey);
+    if (!feedHasLanded) return;
+    markThreadFeedLanded(feedThreadKey);
+    markLaunchNonHomeRoutePainted();
   }, [feedHasLanded, feedThreadKey]);
   const landingFallback = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const reportMetrics = (ready: boolean) => {
+  const reportMetrics = (ready: boolean): boolean => {
     const state = listRef.current?.getState();
-    if (!state) return;
+    if (!state) return !settling;
+    let landed = !settling;
     if (
       settling &&
       ready &&
@@ -3985,10 +4015,13 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
         landingFallback.current = null;
       }
       setLandedListKey(feedThreadKey);
+      markLaunchNonHomeRoutePainted();
+      landed = true;
     }
     // Offset 0 before the first positioning, and the gaps while rows measure in, are not the
     // user leaving the end; only a scroll away stops end following.
     onIsAtEndChange?.(settling || state.isAtEnd || state.isFollowingEnd);
+    return landed;
   };
   const handleMetricsChange = () => reportMetrics(loadedListKey === feedThreadKey);
   const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -4253,20 +4286,44 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     }
   };
 
+  const effectiveFontSize = markdownStyles.assistant.nativeTextStyle.fontSize * fontScale;
   const handleItemSizeChanged = (info: {
     readonly size: number;
+    readonly index: number;
     readonly itemKey: string;
     readonly itemData: GroupedThreadFeedRow;
   }) => {
+    const entry = info.itemData;
     const hasGapControl = gapSeamsByRow.has(info.itemKey);
+    const isStreamingActiveTurn =
+      entry.type === "message" &&
+      unsettledTurnId !== null &&
+      entry.message.runId === unsettledTurnId;
+    const isSetupAnchored =
+      info.index === setupAnchorIndex &&
+      (Boolean(props.worktreeSetup) || Boolean(props.preparingWorktree));
     const isUserExpanded =
       expandedWorkRows[info.itemKey] === true ||
-      (info.itemData.type === "activity-group" &&
-        info.itemData.activities.some((activity) => expandedWorkRows[activity.id] === true));
-    if (contentWidth > 0 && !isUserExpanded) {
-      recordThreadRowHeight(feedThreadKey, contentWidth, info.itemKey, info.size, {
-        hasGapControl,
-      });
+      (entry.type === "work-toggle" && expandedWorkGroups[entry.groupId] === true) ||
+      (entry.type === "run-fold" && expandedTurnIds.has(entry.runId)) ||
+      (entry.type === "activity-group" &&
+        (expandedWorkGroups[entry.id] === true ||
+          (entry.runId !== null && expandedTurnIds.has(entry.runId)) ||
+          entry.activities.some(
+            (activity) =>
+              expandedWorkRows[activity.id] === true || expandedWorkGroups[activity.id] === true,
+          )));
+    if (contentWidth > 0 && !isStreamingActiveTurn && !isSetupAnchored && !isUserExpanded) {
+      recordThreadRowHeight(
+        feedThreadKey,
+        contentWidth,
+        effectiveFontSize,
+        info.itemKey,
+        info.size,
+        {
+          hasGapControl,
+        },
+      );
     }
     if (disclosureMotionRef.current && !disclosureMotionRef.current.playing) {
       settleDisclosureAfterLayout();
@@ -4405,9 +4462,15 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   };
   const getEstimatedItemSize = (entry: GroupedThreadFeedRow) => {
     const hasGapControl = gapSeamsByRow.has(entry.id);
-    const cached = getCachedThreadRowHeight(feedThreadKey, contentWidth, entry.id, {
-      hasGapControl,
-    });
+    const cached = getCachedThreadRowHeight(
+      feedThreadKey,
+      contentWidth,
+      effectiveFontSize,
+      entry.id,
+      {
+        hasGapControl,
+      },
+    );
     if (cached !== undefined) return cached;
     return estimateThreadFeedEntrySize(
       entry,
@@ -4423,11 +4486,10 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     );
   };
   // Row geometry inputs mostly arrive as props with no handler here. LegendList
-  // reads getFixedItemSize only when it renders, so its size cache is cleared
-  // after the commit that hands it rows at the new geometry; clearing earlier
-  // re-caches old sizes.
+  // reads getFixedItemSize and getEstimatedItemSize only when it renders, so its size cache is
+  // cleared after the commit that hands it rows at the new geometry; clearing earlier re-caches
+  // old sizes.
   const { textSizeKey } = workRowSizing;
-  const hasHtmlRenders = presentedFeed.some((entry) => entry.type === "html-render");
   const previousRowGeometry = useRef({ textSizeKey, contentWidth, gapRowsKey });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears LegendList size caches after the commit that brings new row geometry
   useLayoutEffect(() => {
@@ -4439,14 +4501,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     )
       return;
     previousRowGeometry.current = { textSizeKey, contentWidth, gapRowsKey };
-    if (
-      previous.textSizeKey !== textSizeKey ||
-      previous.gapRowsKey !== gapRowsKey ||
-      hasHtmlRenders
-    ) {
-      listRef.current?.clearCaches({ mode: "sizes" });
-    }
-  }, [textSizeKey, contentWidth, hasHtmlRenders, gapRowsKey, listRef, previousRowGeometry]);
+    listRef.current?.clearCaches({ mode: "sizes" });
+  }, [textSizeKey, contentWidth, gapRowsKey, listRef, previousRowGeometry]);
 
   const renderItem = (info: { item: GroupedThreadFeedRow; index: number }) => {
     let rowBody: ReactNode = (
@@ -4655,10 +4711,22 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             alignItemsAtEnd
             initialScrollAtEnd
             onReady={() => {
+              perfProbe?.mark("feed-ready");
               setLoadedListKey(feedThreadKey);
-              reportMetrics(true);
-              // Never leave the feed hidden if end following stalls short of the end.
-              landingFallback.current = setTimeout(() => setLandedListKey(feedThreadKey), 1000);
+              if (landingFallback.current !== null) {
+                clearTimeout(landingFallback.current);
+                landingFallback.current = null;
+              }
+              const landed = reportMetrics(true);
+              if (!landed) {
+                // Never leave the feed hidden if end following stalls short of the end.
+                landingFallback.current = setTimeout(() => {
+                  landingFallback.current = null;
+                  perfProbe?.mark("feed-landing-fallback");
+                  setLandedListKey(feedThreadKey);
+                  markLaunchNonHomeRoutePainted();
+                }, 1000);
+              }
             }}
             onLayout={handleMetricsChange}
             onItemSizeChanged={handleItemSizeChanged}
@@ -4801,12 +4869,28 @@ function MessageImageGalleryScope(props: {
   children: ReactNode;
 }) {
   const { entry, environmentId, threadId, workspaceRoot } = props;
-  const images =
-    entry.type === "message"
+  const latestRef = useRef({ entry, environmentId, threadId, workspaceRoot });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the lazy gallery getter pointed at the latest row props without propagating context changes on render
+  useLayoutEffect(() => {
+    latestRef.current = { entry, environmentId, threadId, workspaceRoot };
+  }, [entry, environmentId, threadId, workspaceRoot]);
+  const getGallery = useCallback(() => {
+    const current = latestRef.current;
+    return current.entry.type === "message"
       ? [
-          ...messageImageGallery(entry.message, { environmentId, threadId, workspaceRoot }),
-          ...composerImageGallery(entry.pendingMessage?.attachments ?? [], environmentId),
+          ...messageImageGallery(current.entry.message, {
+            environmentId: current.environmentId,
+            threadId: current.threadId,
+            workspaceRoot: current.workspaceRoot,
+          }),
+          ...composerImageGallery(
+            current.entry.pendingMessage?.attachments ?? [],
+            current.environmentId,
+          ),
         ]
       : [];
-  return <FilePreviewGallery value={images}>{props.children}</FilePreviewGallery>;
+  }, []);
+  return (
+    <FilePreviewGalleryProvider value={getGallery}>{props.children}</FilePreviewGalleryProvider>
+  );
 }

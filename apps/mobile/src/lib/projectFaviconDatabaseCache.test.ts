@@ -27,12 +27,14 @@ vi.mock("expo-file-system", () => ({
   },
 }));
 
+import type { SQLiteDatabase } from "expo-sqlite";
 import { EnvironmentId } from "@t3tools/contracts";
 
 import {
   downscaleProjectFavicon,
   peekProjectFaviconDataUrlSync,
   resetProjectFaviconSyncCacheForTests,
+  setProjectFaviconDatabaseProvider,
   setProjectFaviconSyncReaderForTests,
 } from "./projectFaviconDatabaseCache";
 
@@ -111,5 +113,32 @@ describe("mobile project icon thumbnails", () => {
     expect(peekProjectFaviconDataUrlSync({ environmentId, cwd: "/bad" })).toBeNull();
     expect(peekProjectFaviconDataUrlSync({ environmentId, cwd: "/missing" })).toBeNull();
     expect(reader).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads cached favicons through the shared SQLite handle without opening or closing a separate handle", () => {
+    const dataUrl = `data:image/png;base64,${png}`;
+    const getAllSync = vi.fn(() => [
+      {
+        payload: JSON.stringify({
+          environmentId: "env-shared",
+          cwd: "/repo-shared",
+          faviconPath: null,
+          revision: "v1",
+          dataUrl,
+        }),
+      },
+    ]);
+    const closeSync = vi.fn();
+    const provider = vi.fn(() => ({ getAllSync, closeSync }) as unknown as SQLiteDatabase);
+    setProjectFaviconDatabaseProvider(provider);
+    try {
+      const environmentId = EnvironmentId.make("env-shared");
+      expect(peekProjectFaviconDataUrlSync({ environmentId, cwd: "/repo-shared" })).toBe(dataUrl);
+      expect(provider).toHaveBeenCalledTimes(1);
+      expect(getAllSync).toHaveBeenCalledTimes(1);
+      expect(closeSync).not.toHaveBeenCalled();
+    } finally {
+      setProjectFaviconDatabaseProvider(null);
+    }
   });
 });

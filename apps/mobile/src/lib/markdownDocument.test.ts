@@ -139,4 +139,18 @@ describe("fast single-pass inline file link rewriting", () => {
     const plain = "No file paths or tables here, just regular text.";
     expect(render(plain)).toBe(plain);
   });
+
+  it("preserves exact offsets when Markdown starts with a UTF-8 BOM", () => {
+    const markdown = "\uFEFFSee `src/app.ts:42` and /tmp/output.log.";
+    const rewritten = markdownWithInlineFileLinks(markdown, ENRICHED_INLINE_FILE_LINK_REGEX);
+    expect(rewritten).toBe(
+      "\uFEFFSee [src/app.ts:42](<src/app.ts:42>) and [/tmp/output.log](</tmp/output.log>).",
+    );
+    expect(extractMarkdownLinkUrls("\uFEFFhttps://example.com/bom")).toEqual([
+      "https://example.com/bom",
+    ]);
+    expect(extractMarkdownLinkUrls("\uFEFF[ref][id]\n[id]: https://ref.example.com/bom")).toEqual([
+      "https://ref.example.com/bom",
+    ]);
+  });
 });

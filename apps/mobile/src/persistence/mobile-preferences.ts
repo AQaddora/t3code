@@ -238,6 +238,10 @@ export class MobilePreferencesStore extends Context.Service<
   MobilePreferencesStore,
   {
     readonly load: Effect.Effect<Preferences, MobilePreferencesLoadError>;
+    readonly reconcileFallback: Effect.Effect<
+      Option.Option<Preferences>,
+      MobilePreferencesLoadError
+    >;
     readonly savePatch: (
       patch: Partial<Preferences>,
     ) => Effect.Effect<Preferences, MobilePreferencesSaveError>;
@@ -246,6 +250,13 @@ export class MobilePreferencesStore extends Context.Service<
     ) => Effect.Effect<Preferences, MobilePreferencesSaveError>;
   }
 >()("@t3tools/mobile/persistence/mobile-preferences/MobilePreferencesStore") {}
+
+let cacheResetEpoch = 0;
+
+/** Invalidates in-memory cached preferences across singleton test runtimes. */
+export function resetMobilePreferencesCacheForTests(): void {
+  cacheResetEpoch += 1;
+}
 
 const isToolCallVisibility = Schema.is(ToolCallVisibility);
 const isPullRequestMergeMethod = Schema.is(PullRequestMergeMethod);
@@ -617,6 +628,14 @@ export const make = Effect.fn("MobilePreferencesStore.make")(function* () {
   // Only populated after an authoritative SQLite read or save; degraded fallback reads stay
   // uncached so a later savePatch re-queries SQLite instead of clobbering saved preferences.
   const cached = yield* Ref.make(Option.none<Preferences>());
+  let instanceCacheEpoch = cacheResetEpoch;
+
+  const syncCacheReset = Effect.gen(function* () {
+    if (instanceCacheEpoch === cacheResetEpoch) return;
+    instanceCacheEpoch = cacheResetEpoch;
+    yield* Ref.set(cached, Option.none());
+    yield* Ref.set(lastUpdatedAt, 0);
+  });
 
   const parsePayload = (raw: string | null): Preferences | null => {
     if (raw === null || !raw.trim()) return null;
@@ -792,6 +811,7 @@ export const make = Effect.fn("MobilePreferencesStore.make")(function* () {
   });
 
   const loadCached = Effect.gen(function* () {
+    yield* syncCacheReset;
     const current = yield* Ref.get(cached);
     if (Option.isSome(current)) {
       return { preferences: current.value, authoritative: true } as const;
@@ -806,6 +826,65 @@ export const make = Effect.fn("MobilePreferencesStore.make")(function* () {
 
   const load = lock
     .withPermits(1)(loadCached.pipe(Effect.map((loaded) => loaded.preferences)))
+    .pipe(Effect.mapError((cause) => new MobilePreferencesLoadError({ cause })));
+
+  // Post-splash reconciliation checks Keychain once for newer preferences written during a
+  // previous transient SQLite outage, keeping cold-launch SQLite reads free of Keychain IPC.
+  const reconcileFallback = lock
+    .withPermits(1)(
+      Effect.gen(function* () {
+        yield* syncCacheReset;
+        const fallbackResult = yield* Effect.result(
+          secureStorage.getItem(PREFERENCES_FALLBACK_KEY),
+        );
+        if (fallbackResult._tag === "Failure") {
+          yield* Effect.logWarning("Could not inspect the mobile preferences fallback.").pipe(
+            Effect.annotateLogs({ error: fallbackResult.failure }),
+          );
+          return Option.none<Preferences>();
+        }
+        const fallbackJson = fallbackResult.success;
+        if (fallbackJson === null) {
+          return Option.none<Preferences>();
+        }
+
+        const databaseResult = yield* Effect.result(database.loadPreferencesJson);
+        if (databaseResult._tag === "Failure") {
+          return Option.none<Preferences>();
+        }
+        const storedJson = databaseResult.success;
+        const storedPreferences = Option.isSome(storedJson)
+          ? parsePayload(storedJson.value.payload)
+          : null;
+        const fallback = parseFallback(fallbackJson);
+        const fallbackIsNewer =
+          fallback !== null &&
+          (storedPreferences === null ||
+            (Option.isSome(storedJson) && fallback.updatedAt > storedJson.value.updatedAt));
+
+        if (fallbackIsNewer) {
+          yield* Ref.update(lastUpdatedAt, (last) => Math.max(last, fallback.updatedAt));
+          const saved = yield* saveJson(fallback.payload, fallback.updatedAt);
+          const sanitized = sanitizePreferences(fallback.preferences);
+          if (saved) {
+            yield* Ref.set(cached, Option.some(sanitized));
+            updateBootSnapshot({ preferences: extractBootSnapshotPreferences(sanitized) });
+          }
+          return Option.some(sanitized);
+        }
+
+        yield* secureStorage
+          .removeItem(PREFERENCES_FALLBACK_KEY)
+          .pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("Could not remove a stale mobile preferences fallback.").pipe(
+                Effect.annotateLogs({ error }),
+              ),
+            ),
+          );
+        return Option.none<Preferences>();
+      }),
+    )
     .pipe(Effect.mapError((cause) => new MobilePreferencesLoadError({ cause })));
 
   const update = Effect.fn("MobilePreferencesStore.update")(
@@ -837,6 +916,7 @@ export const make = Effect.fn("MobilePreferencesStore.make")(function* () {
 
   return MobilePreferencesStore.of({
     load,
+    reconcileFallback,
     update,
     savePatch: Effect.fn("MobilePreferencesStore.savePatch")((patch) => update(() => patch)),
   });

@@ -43,10 +43,6 @@ import { DEFAULT_SETTINGS_PAGE } from "./features/layout/workspace/workspace-tab
 import { SettingsEnvironmentFilterProvider } from "./features/settings/settings-environment-filter";
 import { openSettings, settingsOpenIn } from "./features/settings/settings-navigation";
 import { ShowcaseReadyMarker } from "./features/showcase/ShowcaseCaptureCoordinator";
-import {
-  FullscreenThreadRouteScreen,
-  ThreadRouteScreen,
-} from "./features/threads/ThreadRouteScreen";
 import { NewTaskFlowProvider } from "./features/threads/new-task-flow-provider";
 import { newTaskFlowKey } from "./features/threads/new-task-flow-state";
 import { isDraftThreadRoute } from "./features/threads/thread-route-state";
@@ -57,15 +53,32 @@ import { useNativeLayoutMetrics } from "./native/native-layout-metrics";
 import { isPresentedRoute } from "./native/workspace-stack-projection";
 
 // Defers evaluating non-launch route modules until the route renders while preserving the exact
-// component type for React Navigation static param inference.
+// component type for React Navigation static param inference. Skip closure caching in __DEV__ so
+// Fast Refresh picks up updated screen exports cleanly.
 function lazyScreen<T extends ComponentType<never>>(load: () => T): T {
   let Resolved: ComponentType<Record<string, unknown>> | null = null;
   function LazyScreen(props: Record<string, unknown>) {
-    Resolved ??= load() as unknown as ComponentType<Record<string, unknown>>;
-    return createElement(Resolved, props);
+    const Component =
+      typeof __DEV__ !== "undefined" && __DEV__
+        ? (load() as unknown as ComponentType<Record<string, unknown>>)
+        : (Resolved ??= load() as unknown as ComponentType<Record<string, unknown>>);
+    return createElement(Component, props);
   }
   return LazyScreen as unknown as T;
 }
+
+const ThreadRouteScreenLazy = lazyScreen(
+  () =>
+    (
+      require("./features/threads/ThreadRouteScreen") as typeof import("./features/threads/ThreadRouteScreen")
+    ).ThreadRouteScreen,
+);
+const FullscreenThreadRouteScreenLazy = lazyScreen(
+  () =>
+    (
+      require("./features/threads/ThreadRouteScreen") as typeof import("./features/threads/ThreadRouteScreen")
+    ).FullscreenThreadRouteScreen,
+);
 
 const ComponentCatalogScreenLazy = lazyScreen(
   () =>
@@ -958,9 +971,13 @@ function RootStackLayout(props: {
   const routeDraftId = Array.isArray(draftParams?.draftId)
     ? draftParams.draftId[0]
     : draftParams?.draftId;
+  const hasNewTaskRoute =
+    draftRoute !== undefined ||
+    props.state.routes.some((route) => route.name.startsWith("NewTask"));
 
   return (
     <NewTaskFlowProvider
+      enabled={hasNewTaskRoute}
       active={draftRouteOnTop}
       flowKey={draftRoute === undefined ? undefined : newTaskFlowKey(draftRoute)}
       routeDraftId={routeDraftId}
@@ -1126,7 +1143,7 @@ const RootStackConfig = createWorkspaceStackNavigator({
       options: SEARCH_SHEET_ROUTE,
     }),
     Thread: createNativeStackScreen({
-      screen: ThreadRouteScreen,
+      screen: ThreadRouteScreenLazy,
       linking: { path: "threads/:environmentId?/:threadId?", alias: ["new/draft"] },
       options: pageRoute({ duoMinimize: "onScrollUp" }),
     }),
@@ -1201,7 +1218,7 @@ const RootStackConfig = createWorkspaceStackNavigator({
       options: pageRoute({ header: "solid" }),
     }),
     ThreadInspectorFullscreen: createNativeStackScreen({
-      screen: FullscreenThreadRouteScreen,
+      screen: FullscreenThreadRouteScreenLazy,
       options: modalRoute({ header: "glass", itemStyle: "editor", duoMinimize: "onScrollUp" }),
     }),
     ThreadDevicePreview: createNativeStackScreen({

@@ -691,8 +691,12 @@ function transformNativeMarkdown(
     const cached = nativeTransformCache.get(cacheKey);
     if (cached !== undefined) return cached;
   }
-  const [, source] = splitLeadingBom(markdown);
-  const fast = scanNativeMarkdownFast(source, fileLink, tableBreaks);
+  const [bom, source] = splitLeadingBom(markdown);
+  // Fall back to AST when a leading BOM is present so source offsets stay 100% consistent.
+  const fast =
+    bom.length > 0
+      ? ({ kind: "fallback" } as const)
+      : scanNativeMarkdownFast(source, fileLink, tableBreaks);
   if (fast.kind === "unchanged") {
     if (cacheable) nativeTransformCache.set(cacheKey, markdown);
     return markdown;
@@ -1232,12 +1236,13 @@ export function extractMarkdownLinkUrls(markdown: string): ReadonlyArray<string>
   ) {
     return [];
   }
+  const [, source] = splitLeadingBom(markdown);
   const urls = new Set<string>();
   const definitions = new Map<string, string>();
   const nonFencedLines: string[] = [];
   let fence: { readonly run: string; readonly indent: number } | undefined;
 
-  for (const line of markdown.split(/\r\n|\r|\n/)) {
+  for (const line of source.split(/\r\n|\r|\n/)) {
     if (fence !== undefined) {
       const run = FENCE_END.exec(line)?.[1];
       const closes = run !== undefined && run[0] === fence.run[0] && run.length >= fence.run.length;

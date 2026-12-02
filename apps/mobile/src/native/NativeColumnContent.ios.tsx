@@ -20,8 +20,21 @@ import {
 } from "./v5-workspace-context";
 
 const METRIC_EPSILON = 0.5;
+const MAX_CACHED_COLUMN_METRICS = 16;
 // Remembers each column's real UIKit geometry per window size so remounts start with 0-delta metrics.
 const lastMeasuredByColumn = new Map<string, NativeLayoutMetrics>();
+
+function rememberColumnMetrics(key: string, metrics: NativeLayoutMetrics): void {
+  if (lastMeasuredByColumn.has(key)) {
+    lastMeasuredByColumn.delete(key);
+  }
+  lastMeasuredByColumn.set(key, metrics);
+  while (lastMeasuredByColumn.size > MAX_CACHED_COLUMN_METRICS) {
+    const oldest = lastMeasuredByColumn.keys().next().value;
+    if (oldest === undefined) break;
+    lastMeasuredByColumn.delete(oldest);
+  }
+}
 
 function columnCacheKey(column: string | undefined, primary: boolean | undefined): string {
   const win = typeof Dimensions?.get === "function" ? Dimensions.get("window") : null;
@@ -140,7 +153,7 @@ export function NativeColumnContent(props: {
   const onMetrics = (next: NativeLayoutMetrics) => {
     // A hidden tab's insets lack the bars UIKit lays out only for the selected tab.
     if (tabActivity && !tabActivity.isActive()) return;
-    lastMeasuredByColumn.set(cacheKey, next);
+    rememberColumnMetrics(cacheKey, next);
     if (props.column !== undefined) shared?.publish(props.column, next);
     setMeasured((current) => {
       const baseline = current ?? fallbackMetrics;

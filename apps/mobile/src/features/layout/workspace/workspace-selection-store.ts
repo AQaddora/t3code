@@ -5,7 +5,7 @@ import * as Linking from "expo-linking";
 import { AppState, Dimensions, Platform } from "react-native";
 
 import { environmentCatalog } from "../../../connection/catalog";
-import { deriveLayout } from "../../../lib/layout";
+import { deriveLayout, windowHasColumnsBeforeMetrics } from "../../../lib/layout";
 import { rootStackState, type RootStackNavigation } from "../../../lib/root-stack-reset";
 import {
   NATIVE_METRICS_TIMEOUT_MS,
@@ -38,12 +38,13 @@ import {
 
 // Only iOS columns reopen a remembered page; Android always opens a tab on its list.
 const REMEMBERS = Platform.OS === "ios";
-const MEDIUM_LAYOUT_MIN_WIDTH = 600;
-const SPLIT_SIDEBAR_MIN_WIDTH = 280;
 
 // Read synchronously when a tab opens, so it lives in memory and is saved when the app leaves
 // the foreground rather than on every chat switch.
 let selections: WorkspaceSelections = {};
+// Tracks only user-navigated selections recorded in this session so authoritative SQLite
+// preferences always beat a stale bootSnapshot seed while preserving in-session navigation.
+let sessionSelections: WorkspaceSelections = {};
 let saved = selections;
 let hydrated = false;
 let hydration: Promise<void> | null = null;
@@ -51,23 +52,6 @@ let appStateSubscriptionInstalled = false;
 let startedOpeningLaunchThreadKey: string | null = null;
 let launchLink: Promise<string | null> | null = null;
 let launchLinkRead: { readonly url: string | null } | null = null;
-
-function windowHasColumnsBeforeMetrics(input: {
-  readonly isPad: boolean;
-  readonly window: { readonly width: number; readonly height: number };
-  readonly screen: { readonly width: number; readonly height: number };
-}): boolean | undefined {
-  const { window, screen } = input;
-  if (window.width < Math.min(MEDIUM_LAYOUT_MIN_WIDTH, SPLIT_SIDEBAR_MIN_WIDTH + 320)) {
-    return false;
-  }
-  const fullScreen =
-    Math.min(window.width, window.height) === Math.min(screen.width, screen.height) &&
-    Math.max(window.width, window.height) === Math.max(screen.width, screen.height);
-  return input.isPad && fullScreen && deriveLayout(window).variant === "expanded"
-    ? true
-    : undefined;
-}
 
 function windowColumnsBeforeMetrics(): boolean | undefined {
   return windowHasColumnsBeforeMetrics({
@@ -162,7 +146,7 @@ export function hydrateWorkspaceSelections() {
   if (!hydrated) {
     const snapshotSelections = readBootSnapshotSync()?.preferences?.workspaceSelections;
     if (snapshotSelections !== undefined) {
-      selections = { ...withoutRouteKeys(snapshotSelections), ...selections };
+      selections = { ...withoutRouteKeys(snapshotSelections), ...sessionSelections };
       saved = selections;
       hydrated = true;
       installBackgroundSaveListener();
@@ -171,8 +155,10 @@ export function hydrateWorkspaceSelections() {
   }
   hydration ??= loadPreferences()
     .then((preferences) => {
-      selections = { ...withoutRouteKeys(preferences.workspaceSelections), ...selections };
-      saved = selections;
+      const authoritative = withoutRouteKeys(preferences.workspaceSelections);
+      const next = { ...authoritative, ...sessionSelections };
+      selections = next;
+      saved = Object.keys(sessionSelections).length === 0 ? next : authoritative;
       hydrated = true;
       installBackgroundSaveListener();
       maybeStartOpeningLaunchThread(selections.threads);
@@ -198,8 +184,11 @@ export function currentWorkspaceSelections() {
  */
 export function recordWorkspaceSelections(state: NavigationState | undefined) {
   if (!REMEMBERS || !state) return;
-  const next = workspaceSelectionsIn(state.routes.slice(0, state.index + 1), selections);
-  if (next === selections) return;
+  const routes = state.routes.slice(0, state.index + 1);
+  const nextSession = workspaceSelectionsIn(routes, sessionSelections);
+  const next = workspaceSelectionsIn(routes, selections);
+  if (nextSession === sessionSelections && next === selections) return;
+  sessionSelections = nextSession;
   selections = next;
   updateBootSnapshot({
     preferences: { workspaceSelections: withoutRouteKeys(next) },
@@ -331,6 +320,7 @@ export function firstWorkspaceDetailOpen(navigation: RootStackNavigation) {
 /** Resets module-level launch state for isolated unit tests. */
 export function resetWorkspaceSelectionStoreForTests(): void {
   selections = {};
+  sessionSelections = {};
   saved = selections;
   hydrated = false;
   hydration = null;

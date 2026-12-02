@@ -18,8 +18,10 @@ import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-gro
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
 import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
+import { Atom } from "effect/reactivity";
 import {
   use,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -32,6 +34,7 @@ import {
   ScrollView,
   useWindowDimensions,
   View,
+  type GestureResponderEvent,
   type ScrollViewProps,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
@@ -103,15 +106,30 @@ import {
   type HomeProjectSortOrder,
   sortHomeProjectScopes,
 } from "./homeThreadList";
+import { perfProbe } from "../development/perf-probe-hooks";
+import { updateBootSnapshot } from "../../persistence/boot-snapshot";
+import { shellCachesReadAtom } from "../../state/shell";
+import {
+  applyBootFirstScreenShelfCounts,
+  captureHomeFirstScreenSnapshot,
+  homeFirstScreenFilterKey,
+  homeFirstScreenSignature,
+  type HydratedHomeBootFirstScreen,
+} from "./home-boot-snapshot";
 import {
   HomeFirstPaintReadyContext,
   markHomeFirstPaintReady,
-  scheduleHomeFirstPaintReady,
   useHomeFirstPaintReady,
 } from "./home-first-paint-gate";
+import { createSwipeRowActivation } from "./swipe-row-activation";
 import { SwipeableScrollGateProvider, useSwipeableScrollGate } from "./thread-swipe-actions";
 import { useFabScroll } from "./FabScrollContext";
-import { holdLaunchSplashForHomeRows, settleLaunchSplashHomeRows } from "./home-launch-splash";
+import {
+  holdLaunchSplashForHomeRows,
+  markLaunchSplashHomeBootSnapshotRowsRendered,
+  settleLaunchSplashHomeRows,
+  usePostSplashReady,
+} from "./home-launch-splash";
 import {
   useWorkspaceTabControls,
   useWorkspaceTabsSelector,
@@ -122,6 +140,7 @@ import { deriveHomeEmptyState } from "./home-empty-state";
 interface HomeScreenProps {
   /** Whether this list is the one on screen; see `useHomeRouteVisible`. */
   readonly visible: boolean;
+  readonly bootFirstScreen?: HydratedHomeBootFirstScreen | null;
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
@@ -174,9 +193,13 @@ interface HomeScreenProps {
 const ESTIMATED_THREAD_LIST_V2_ROW_HEIGHT = 72;
 const THREAD_LIST_V2_INITIAL_DRAW_DISTANCE = 150;
 const THREAD_LIST_V2_DRAW_DISTANCE = 1_000;
-const FIRST_PAINT_SAFETY_TIMEOUT_MS = 500;
+const FIRST_PAINT_SAFETY_TIMEOUT_MS = 2_000;
+const LAYOUT_ANIMATIONS_IDLE_SETTLE_MS = 750;
 const EMPTY_ENVIRONMENT_LABELS: ReadonlyMap<string, string | null> = new Map();
 const EMPTY_ROW_PERMISSIONS: ReadonlyMap<EnvironmentId, ThreadRowPermissions> = new Map();
+const EMPTY_ROW_PERMISSIONS_ATOM = Atom.make<ReadonlyMap<EnvironmentId, ThreadRowPermissions>>(
+  EMPTY_ROW_PERMISSIONS,
+).pipe(Atom.keepAlive);
 
 function HomeTopContentSpacer() {
   return <View className="h-4" />;
@@ -304,6 +327,26 @@ export function HomeScreen(props: HomeScreenProps) {
       animated: false,
     });
   });
+  const [swipeRowActivation] = useState(createSwipeRowActivation);
+  const activateVisibleRows = useCallback(
+    (rows: ReadonlyArray<ThreadListV2ListItem>) => {
+      const state = listRef.current?.getState();
+      if (state === undefined || !(state.end >= 0)) return;
+      swipeRowActivation.activate(
+        rows.slice(Math.max(0, state.start - 2), state.end + 3).map((row) => row.key),
+      );
+    },
+    [swipeRowActivation],
+  );
+  // Status-bar, accessibility and programmatic scrolls bypass the gate; activate visible rows after settling.
+  const activationTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears any pending scroll-settle swipe-row activation timer on unmount
+  useEffect(
+    () => () => {
+      clearTimeout(activationTimerRef.current);
+    },
+    [],
+  );
   const handleListScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     onFabScroll?.(event);
     if (workspace)
@@ -311,6 +354,18 @@ export function HomeScreen(props: HomeScreenProps) {
         "threads",
         Math.max(0, event.nativeEvent.contentOffset.y + contentTopInset),
       );
+    clearTimeout(activationTimerRef.current);
+    activationTimerRef.current = setTimeout(
+      () => activateVisibleRows(listRef.current?.getState().data ?? []),
+      200,
+    );
+  };
+  const trackListTouches = (event: GestureResponderEvent, started: boolean) => {
+    const { changedTouches, touches } = event.nativeEvent;
+    swipeRowActivation.trackTouches(
+      started ? changedTouches.map((touch) => String(touch.identifier)) : [],
+      touches.map((touch) => String(touch.identifier)),
+    );
   };
   const { swipeEnabled, scrollGateHandlers } = useSwipeableScrollGate({
     onScroll: handleListScroll,
@@ -432,8 +487,12 @@ export function HomeScreen(props: HomeScreenProps) {
     toggleWorkingShelf,
   } = useThreadListV2ShelfPreferences();
   const now = useThreadListNow(props.threads);
+  const shellCachesRead = useAtomValue(shellCachesReadAtom);
+  const postSplashReady = usePostSplashReady();
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
-  const rowPermissionsByEnvironmentId = useAtomValue(threadRowPermissionsAtom);
+  const rowPermissionsByEnvironmentId = useAtomValue(
+    firstPaintReady ? threadRowPermissionsAtom : EMPTY_ROW_PERMISSIONS_ATOM,
+  );
   const {
     providersByEnvironmentId,
     machineByEnvironmentId,
@@ -446,13 +505,17 @@ export function HomeScreen(props: HomeScreenProps) {
     activeReorderEnvironmentIds,
     titleRegenerationEnvironmentIds,
   } = listEnvironments;
+  const effectiveSettlementEnvironmentIds =
+    props.bootFirstScreen && settlementEnvironmentIds.size === 0
+      ? props.bootFirstScreen.settlementEnvironmentIds
+      : settlementEnvironmentIds;
   const { locale: snoozeMenuLocale, presetsByEnvironment: resolvedSnoozePresets } =
     useThreadListV2SnoozePresets(snoozePresetsByEnvironmentId, now);
   const resolveProviderInstance = useThreadRowProviderInstanceResolver(providersByEnvironmentId);
   const pendingOrder = usePendingThreadOrder();
   const {
     layout: threadListV2Layout,
-    items: threadListV2Items,
+    items: rawThreadListV2Items,
     contentOnlyThreadKeys,
     olderSettledShelf,
   } = useThreadListV2({
@@ -462,7 +525,7 @@ export function HomeScreen(props: HomeScreenProps) {
     projectRefs: v2ScopedProjectGroup === null ? null : v2ScopedProjectGroup.projectRefs,
     searchQuery: props.searchQuery,
     searchMatches: threadSearchMatchByKey,
-    settlementEnvironmentIds,
+    settlementEnvironmentIds: effectiveSettlementEnvironmentIds,
     snoozeEnvironmentIds,
     pinReorderEnvironmentIds,
     activeReorderEnvironmentIds,
@@ -477,6 +540,26 @@ export function HomeScreen(props: HomeScreenProps) {
     settledShelfExpanded,
     selectedThreadKey,
   });
+  const bootFirstScreenShelfCounts = props.bootFirstScreen?.shelfCounts;
+  const threadListV2Items = useMemo(
+    () =>
+      bootFirstScreenShelfCounts
+        ? applyBootFirstScreenShelfCounts(rawThreadListV2Items, bootFirstScreenShelfCounts, {
+            workingShelfEnabled,
+            workingShelfExpanded,
+            snoozedShelfExpanded,
+            settledShelfExpanded,
+          })
+        : rawThreadListV2Items,
+    [
+      bootFirstScreenShelfCounts,
+      rawThreadListV2Items,
+      settledShelfExpanded,
+      snoozedShelfExpanded,
+      workingShelfEnabled,
+      workingShelfExpanded,
+    ],
+  );
   // Called as `props.onSelectThread(...)`, the compiler would cache this handler on the whole
   // props object, which is new on every render of Home's parent.
   const { onSelectThread } = props;
@@ -493,6 +576,10 @@ export function HomeScreen(props: HomeScreenProps) {
     onSelectThread(thread);
   };
   useThreadJumpShortcuts(threadListV2Items, selectThread, props.onSelectPendingTask);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the list's visible range after commit to enable swipe gestures on visible rows once interactive
+  useEffect(() => {
+    if (firstPaintReady && swipeEnabled) activateVisibleRows(threadListV2Items);
+  }, [activateVisibleRows, firstPaintReady, swipeEnabled, threadListV2Items]);
 
   const effectiveRowPermissionsByEnvironmentId = firstPaintReady
     ? rowPermissionsByEnvironmentId
@@ -524,6 +611,7 @@ export function HomeScreen(props: HomeScreenProps) {
           fullSwipeWidth={fullSwipeWidth}
           onSwipeableClose={handleSwipeableClose}
           onSwipeableWillOpen={handleSwipeableWillOpen}
+          activationKey={item.key}
           simultaneousSwipeGesture={homeScrollGesture}
         />
       );
@@ -633,6 +721,7 @@ export function HomeScreen(props: HomeScreenProps) {
         onMoveThread={handleMoveThread}
         onSwipeableClose={handleSwipeableClose}
         onSwipeableWillOpen={handleSwipeableWillOpen}
+        activationKey={item.key}
         simultaneousSwipeGesture={homeScrollGesture}
       />
     );
@@ -642,7 +731,6 @@ export function HomeScreen(props: HomeScreenProps) {
   // extraData changes invalidate every visible row; keep all fields referentially stable across ticks.
   const v2ExtraData = useMemo(
     () => ({
-      firstPaintReady,
       snoozeMenuLocale,
       activeNewTask,
       projectByKey,
@@ -656,7 +744,6 @@ export function HomeScreen(props: HomeScreenProps) {
       rowLayout,
     }),
     [
-      firstPaintReady,
       snoozeMenuLocale,
       activeNewTask,
       projectByKey,
@@ -678,20 +765,82 @@ export function HomeScreen(props: HomeScreenProps) {
     props.threads.some((thread) => thread.archivedAt === null);
   // A hidden list gets no layout, so it never reports its rows as laid out.
   const hasRowsToLayOut = props.visible && hasAnyThreads && threadListV2Items.length > 0;
+  const usingBootFirstScreen = props.bootFirstScreen != null;
+  const rowsCommittedMarkedRef = useRef(false);
+  const rowsLoadedMarkedRef = useRef(false);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- holds the native launch splash, which is outside React, until the rows are gone or this list unmounts; a layout effect runs before the splash hides in this commit
   useLayoutEffect(() => {
-    return hasRowsToLayOut ? holdLaunchSplashForHomeRows() : undefined;
-  }, [hasRowsToLayOut]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- guarantees the post-first-paint gate opens even when the list is empty or onLoad does not fire
+    if (!hasRowsToLayOut) return undefined;
+    if (!rowsCommittedMarkedRef.current) {
+      rowsCommittedMarkedRef.current = true;
+      perfProbe?.mark("home-rows-committed");
+    }
+    if (usingBootFirstScreen) {
+      markLaunchSplashHomeBootSnapshotRowsRendered();
+    }
+    return holdLaunchSplashForHomeRows();
+  }, [hasRowsToLayOut, usingBootFirstScreen]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- guarantees the post-first-paint gate opens even when the settled list is genuinely empty or onLoad does not fire
   useEffect(() => {
     if (firstPaintReady) return;
-    if (!hasRowsToLayOut) {
+    if (!hasRowsToLayOut && shellCachesRead) {
       markHomeFirstPaintReady();
       return;
     }
     const timer = setTimeout(markHomeFirstPaintReady, FIRST_PAINT_SAFETY_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [firstPaintReady, hasRowsToLayOut]);
+  }, [firstPaintReady, hasRowsToLayOut, shellCachesRead]);
+  const [layoutAnimationsEnabled, setLayoutAnimationsEnabled] = useState(false);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- defers Reanimated itemLayoutAnimation until post-splash boot and shell hydration settle so UpdateLayoutAnimations/runOnUISync never runs mid-reopen
+  useEffect(() => {
+    if (layoutAnimationsEnabled || !postSplashReady || !firstPaintReady || !shellCachesRead) {
+      return;
+    }
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    const scheduleTimeout = () => {
+      timeoutId = setTimeout(() => {
+        timeoutId = null;
+        setLayoutAnimationsEnabled(true);
+      }, LAYOUT_ANIMATIONS_IDLE_SETTLE_MS);
+    };
+    const frameId =
+      typeof requestAnimationFrame === "function" ? requestAnimationFrame(scheduleTimeout) : null;
+    if (frameId === null) scheduleTimeout();
+    return () => {
+      if (frameId !== null) cancelAnimationFrame(frameId);
+      if (timeoutId !== null) clearTimeout(timeoutId);
+    };
+  }, [firstPaintReady, layoutAnimationsEnabled, postSplashReady, shellCachesRead]);
+  const lastPersistedSnapshotSigRef = useRef<string | null>(null);
+  const activeFilterKey = homeFirstScreenFilterKey(
+    props.selectedEnvironmentId,
+    props.selectedProjectKey,
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- persists the top-20 visible Home rows into the synchronous SQLite boot snapshot once shell caches settle
+  useEffect(() => {
+    if (!props.visible || !shellCachesRead || usingBootFirstScreen || hasSearchQuery) return;
+    const snapshot = captureHomeFirstScreenSnapshot({
+      filterKey: activeFilterKey,
+      items: threadListV2Items,
+      layout: threadListV2Layout,
+      projectByKey,
+      settlementEnvironmentIds,
+    });
+    const signature = homeFirstScreenSignature(snapshot);
+    if (signature === lastPersistedSnapshotSigRef.current) return;
+    lastPersistedSnapshotSigRef.current = signature;
+    updateBootSnapshot({ homeFirstScreen: snapshot });
+  }, [
+    activeFilterKey,
+    hasSearchQuery,
+    projectByKey,
+    props.visible,
+    settlementEnvironmentIds,
+    shellCachesRead,
+    threadListV2Items,
+    threadListV2Layout,
+    usingBootFirstScreen,
+  ]);
   const selectedEnvironmentLabel =
     props.selectedEnvironmentId === null
       ? null
@@ -831,15 +980,22 @@ export function HomeScreen(props: HomeScreenProps) {
       <ScreenContent surface="screen">
         <View className={cn("flex-1", Platform.OS !== "android" && contentBackground)}>
           <HomeFirstPaintReadyContext value={firstPaintReady}>
-            <SwipeableScrollGateProvider enabled={swipeEnabled}>
+            <SwipeableScrollGateProvider enabled={swipeEnabled} activation={swipeRowActivation}>
               <GestureDetector gesture={homeScrollGesture}>
                 <AnimatedLegendList
-                  itemLayoutAnimation={firstPaintReady ? THREAD_LIST_ROW_LAYOUT : undefined}
+                  itemLayoutAnimation={layoutAnimationsEnabled ? THREAD_LIST_ROW_LAYOUT : undefined}
                   ref={listRef}
                   onLoad={() => {
+                    if (!rowsLoadedMarkedRef.current) {
+                      rowsLoadedMarkedRef.current = true;
+                      perfProbe?.mark("home-rows-loaded");
+                    }
                     settleLaunchSplashHomeRows();
-                    scheduleHomeFirstPaintReady();
+                    if (firstPaintReady) activateVisibleRows(threadListV2Items);
                   }}
+                  onTouchStart={(event) => trackListTouches(event, true)}
+                  onTouchEnd={(event) => trackListTouches(event, false)}
+                  onTouchCancel={(event) => trackListTouches(event, false)}
                   renderScrollComponent={Platform.OS === "ios" ? renderHomeScrollView : undefined}
                   data={threadListV2Items}
                   renderItem={renderV2Item}

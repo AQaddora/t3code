@@ -167,6 +167,31 @@ export function useLaunchNonHomeRoutePainted(): boolean {
   );
 }
 
+let homeBootSnapshotRowsRendered = false;
+const homeBootSnapshotRowsListeners = new Set<() => void>();
+
+/**
+ * Marks that HomeScreen actually committed rows hydrated from `bootSnapshot.homeFirstScreen`,
+ * so the splash coordinator knows Frame-1 Home rows exist (not merely an unread snapshot).
+ */
+export function markLaunchSplashHomeBootSnapshotRowsRendered(): void {
+  if (homeBootSnapshotRowsRendered) return;
+  homeBootSnapshotRowsRendered = true;
+  for (const listener of homeBootSnapshotRowsListeners) listener();
+}
+
+export function useLaunchSplashHomeBootSnapshotRowsRendered(): boolean {
+  return useSyncExternalStore(
+    (listener) => {
+      homeBootSnapshotRowsListeners.add(listener);
+      return () => {
+        homeBootSnapshotRowsListeners.delete(listener);
+      };
+    },
+    () => homeBootSnapshotRowsRendered,
+  );
+}
+
 /** Flips true once the native launch splash has hidden (or after the short safety fallback). */
 export const postSplashReadyAtom = Atom.make(false).pipe(
   Atom.keepAlive,
@@ -180,14 +205,16 @@ const postSplashGate = createPostSplashGate({
 export const isPostSplashReady = postSplashGate.isReady;
 export const markPostSplashReady = postSplashGate.markReady;
 export const onPostSplashReady = postSplashGate.onReady;
+export const subscribePostSplashReady = postSplashGate.subscribe;
 
 export function usePostSplashReady(): boolean {
   return useSyncExternalStore(postSplashGate.subscribe, postSplashGate.isReady);
 }
 
 /**
- * Whether the native splash can hide: after preferences are ready and either the boot snapshot /
- * non-Home route or cached shells are ready and Home's list has laid out its rows.
+ * Whether the native splash can hide: after preferences and workspace column readiness settle,
+ * and either rendered boot-snapshot rows / a landed non-Home route or cached shells are ready
+ * with no Home rows still awaiting layout.
  */
 export function splashCanHide(input: {
   readonly preferencesReady: boolean;
@@ -195,8 +222,10 @@ export function splashCanHide(input: {
   readonly homeRowsPending: boolean;
   readonly waitEnded: boolean;
   readonly bootSnapshotReady?: boolean;
+  readonly workspaceColumnsReady?: boolean;
 }): boolean {
   if (!input.preferencesReady) return false;
+  if (input.workspaceColumnsReady === false && !input.waitEnded) return false;
   return (
     input.waitEnded ||
     ((input.shellCachesRead || input.bootSnapshotReady === true) && !input.homeRowsPending)

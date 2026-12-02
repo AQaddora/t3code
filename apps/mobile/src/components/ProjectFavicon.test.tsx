@@ -7,12 +7,21 @@ const harness = vi.hoisted(() => ({
   Passthrough: ({ children }: { children?: unknown }) => children,
   projectFaviconUrlAtomCalls: 0,
   lastImageOnLoad: undefined as unknown,
+  lastImageOnError: undefined as (() => void) | undefined,
+  lastImagePlaceholder: undefined as unknown,
 }));
 
 vi.mock("react-native", () => ({ View: harness.Passthrough }));
 vi.mock("expo-image", () => ({
-  Image: (props: { source: { uri: string }; onLoad?: unknown }) => {
+  Image: (props: {
+    source: { uri: string };
+    placeholder?: unknown;
+    onLoad?: unknown;
+    onError?: () => void;
+  }) => {
     harness.lastImageOnLoad = props.onLoad;
+    harness.lastImageOnError = props.onError;
+    harness.lastImagePlaceholder = props.placeholder;
     return <img alt="" src={props.source.uri} />;
   },
 }));
@@ -128,7 +137,9 @@ it("renders cached data URI synchronously on Home Frame 1 without subscribing to
       ),
     );
     expect(harness.projectFaviconUrlAtomCalls).toBe(0);
-    expect(container.querySelector("img")?.getAttribute("src")).toBe(cachedDataUrl);
+    const frame1Img = container.querySelector("img");
+    expect(frame1Img?.getAttribute("src")).toBe(cachedDataUrl);
+    expect(container.querySelector("span")).toBeNull();
     // Inline data URIs skip onLoad so they never trigger an extra commit wave.
     expect(harness.lastImageOnLoad).toBeUndefined();
 
@@ -144,9 +155,21 @@ it("renders cached data URI synchronously on Home Frame 1 without subscribing to
       ),
     );
     expect(harness.projectFaviconUrlAtomCalls).toBeGreaterThan(0);
-    expect(container.querySelector("img")?.getAttribute("src")).toBe(
-      "https://example.test/favicon.png",
-    );
+    const liveImg = container.querySelector("img");
+    // Same DOM img node proves zero unmount/remount across data: -> https:// transition.
+    expect(liveImg).toBe(frame1Img);
+    expect(liveImg?.getAttribute("src")).toBe("https://example.test/favicon.png");
+    expect(harness.lastImagePlaceholder).toEqual({ uri: cachedDataUrl });
+    // Cached data URI keeps the image visible without flashing a monogram while remote loads.
+    expect(container.querySelector("span")).toBeNull();
+
+    // If the remote URL fails (e.g. offline), keep rendering the cached data URI without flashing a monogram.
+    await act(async () => {
+      harness.lastImageOnError?.();
+    });
+    expect(container.querySelector("img")).toBe(frame1Img);
+    expect(container.querySelector("img")?.getAttribute("src")).toBe(cachedDataUrl);
+    expect(container.querySelector("span")).toBeNull();
   } finally {
     resetProjectFaviconSyncCacheForTests();
     await act(async () => root.unmount());

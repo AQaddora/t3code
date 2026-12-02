@@ -15,15 +15,25 @@ export interface ThreadRowHeightPersistence {
   readonly write: (snapshot: ThreadRowHeightSnapshot) => void;
 }
 
-// LRU buckets keyed by `${threadKey}@${Math.round(contentWidth)}`.
+// LRU buckets keyed by `${threadKey}@${Math.round(contentWidth)}@${Math.round(fontSize * 10)}`.
 const buckets = new Map<string, Map<string, number>>();
 let persistence: ThreadRowHeightPersistence | null = null;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let persistDirty = false;
 
-function bucketKey(threadKey: string, contentWidth: number): string | null {
+function bucketKey(threadKey: string, contentWidth: number, fontSize: number): string | null {
   const roundedWidth = Math.round(contentWidth);
-  if (!threadKey || !Number.isFinite(roundedWidth) || roundedWidth <= 0) return null;
-  return `${threadKey}@${roundedWidth}`;
+  const roundedFontSize = Math.round(fontSize * 10);
+  if (
+    !threadKey ||
+    !Number.isFinite(roundedWidth) ||
+    roundedWidth <= 0 ||
+    !Number.isFinite(roundedFontSize) ||
+    roundedFontSize <= 0
+  ) {
+    return null;
+  }
+  return `${threadKey}@${roundedWidth}@${roundedFontSize}`;
 }
 
 function touchBucket(key: string): Map<string, number> {
@@ -44,30 +54,28 @@ function touchBucket(key: string): Map<string, number> {
 }
 
 function schedulePersist(): void {
+  persistDirty = true;
   if (persistence === null || persistTimer !== null) return;
   persistTimer = setTimeout(() => {
     persistTimer = null;
-    if (persistence !== null) {
-      try {
-        persistence.write(exportThreadRowHeightSnapshot());
-      } catch {}
-    }
+    flushThreadRowHeightPersistence();
   }, PERSIST_DEBOUNCE_MS);
 }
 
 /**
- * Reads a cached measured row height for `(threadKey, Math.round(contentWidth))`.
+ * Reads a cached measured row height for `(threadKey, Math.round(contentWidth), Math.round(fontSize * 10))`.
  * Rows showing a skipped-activity/gap control never use cached heights because the extra control
  * changes their geometry transiently.
  */
 export function getCachedThreadRowHeight(
   threadKey: string,
   contentWidth: number,
+  fontSize: number,
   rowId: string,
   options?: { readonly hasGapControl?: boolean },
 ): number | undefined {
   if (options?.hasGapControl === true) return undefined;
-  const key = bucketKey(threadKey, contentWidth);
+  const key = bucketKey(threadKey, contentWidth, fontSize);
   if (key === null) return undefined;
   const bucket = buckets.get(key);
   if (bucket === undefined) return undefined;
@@ -80,19 +88,20 @@ export function getCachedThreadRowHeight(
 }
 
 /**
- * Records a measured row height for `(threadKey, Math.round(contentWidth))`.
+ * Records a measured row height for `(threadKey, Math.round(contentWidth), Math.round(fontSize * 10))`.
  * Never stores heights for rows currently rendering a skipped-activity/gap toggle.
  */
 export function recordThreadRowHeight(
   threadKey: string,
   contentWidth: number,
+  fontSize: number,
   rowId: string,
   height: number,
   options?: { readonly hasGapControl?: boolean },
 ): void {
   if (options?.hasGapControl === true) return;
   if (!Number.isFinite(height) || height <= 0) return;
-  const key = bucketKey(threadKey, contentWidth);
+  const key = bucketKey(threadKey, contentWidth, fontSize);
   if (key === null) return;
   const roundedHeight = Math.round(height);
   const bucket = touchBucket(key);
@@ -151,6 +160,7 @@ export function configureThreadRowHeightPersistence(
     clearTimeout(persistTimer);
     persistTimer = null;
   }
+  persistDirty = false;
   persistence = nextPersistence;
   if (nextPersistence !== null) {
     try {
@@ -164,11 +174,11 @@ export function flushThreadRowHeightPersistence(): void {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
-  if (persistence !== null) {
-    try {
-      persistence.write(exportThreadRowHeightSnapshot());
-    } catch {}
-  }
+  if (!persistDirty || persistence === null) return;
+  persistDirty = false;
+  try {
+    persistence.write(exportThreadRowHeightSnapshot());
+  } catch {}
 }
 
 export function clearThreadRowHeightCache(): void {
@@ -176,5 +186,6 @@ export function clearThreadRowHeightCache(): void {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
+  persistDirty = false;
   buckets.clear();
 }

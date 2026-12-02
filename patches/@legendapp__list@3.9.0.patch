@@ -183,7 +183,21 @@ index 785118a..346277c 100644
          }
        }
        averageItemSize = totalSize / num;
-@@ -8288,7 +8367,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+@@ -8222,7 +8301,13 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+         };
+       }
+     }
+     clearItemSizeEstimates(ctx);
++    if (mode === "sizes" && state.estimatedItemSizeKeys) {
++      for (const key of state.estimatedItemSizeKeys) {
++        if (!state.sizesKnown.has(key)) state.sizes.delete(key);
++      }
++      state.estimatedItemSizeKeys.clear();
++    }
+     state.sizesKnown.clear();
+     invalidateFixedItemSizes(state);
+     for (const key in state.averageSizes) {
+@@ -8288,7 +8373,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
        contentLength: getContentSize(ctx),
        data: state.props.data,
        dataKey: state.props.dataKey,
@@ -195,7 +209,7 @@ index 785118a..346277c 100644
        elementAtIndex: (index) => {
          var _a3;
          return (_a3 = ctx.viewRefs.get(findContainerId(ctx, getId(state, index)))) == null ? void 0 : _a3.current;
-@@ -8667,6 +8749,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+@@ -8667,6 +8755,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
      estimatedItemSize = 100,
      estimatedListSize,
      extraData,
@@ -203,7 +217,7 @@ index 785118a..346277c 100644
      getFixedItemSize,
      getItemType,
      horizontal,
-@@ -8968,6 +9051,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+@@ -8968,6 +9057,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
      drawDistance,
      estimatedItemSize,
      getFixedItemSize: useWrapIfItem(getFixedItemSize),
@@ -211,7 +225,7 @@ index 785118a..346277c 100644
      getItemType: useWrapIfItem(getItemType),
      hasExternalScroll,
      hideItemsUntilMeasured: experimental_hideItemsUntilMeasured,
-@@ -9285,8 +9369,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+@@ -9285,8 +9375,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
      var _a4, _b2;
      const hadFixedItemSize = !!previousGetFixedItemSize.current;
      previousGetFixedItemSize.current = getFixedItemSize;
@@ -374,7 +388,21 @@ index 8aae009..9633bd9 100644
          }
        }
        averageItemSize = totalSize / num;
-@@ -8267,7 +8346,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+@@ -8201,7 +8280,13 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+         };
+       }
+     }
+     clearItemSizeEstimates(ctx);
++    if (mode === "sizes" && state.estimatedItemSizeKeys) {
++      for (const key of state.estimatedItemSizeKeys) {
++        if (!state.sizesKnown.has(key)) state.sizes.delete(key);
++      }
++      state.estimatedItemSizeKeys.clear();
++    }
+     state.sizesKnown.clear();
+     invalidateFixedItemSizes(state);
+     for (const key in state.averageSizes) {
+@@ -8267,7 +8352,10 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
        contentLength: getContentSize(ctx),
        data: state.props.data,
        dataKey: state.props.dataKey,
@@ -386,7 +414,7 @@ index 8aae009..9633bd9 100644
        elementAtIndex: (index) => {
          var _a3;
          return (_a3 = ctx.viewRefs.get(findContainerId(ctx, getId(state, index)))) == null ? void 0 : _a3.current;
-@@ -8646,6 +8728,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+@@ -8646,6 +8734,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
      estimatedItemSize = 100,
      estimatedListSize,
      extraData,
@@ -394,7 +422,7 @@ index 8aae009..9633bd9 100644
      getFixedItemSize,
      getItemType,
      horizontal,
-@@ -8947,6 +9030,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+@@ -8947,6 +9036,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
      drawDistance,
      estimatedItemSize,
      getFixedItemSize: useWrapIfItem(getFixedItemSize),
@@ -402,7 +430,7 @@ index 8aae009..9633bd9 100644
      getItemType: useWrapIfItem(getItemType),
      hasExternalScroll,
      hideItemsUntilMeasured: experimental_hideItemsUntilMeasured,
-@@ -9264,8 +9348,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+@@ -9264,8 +9354,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
      var _a4, _b2;
      const hadFixedItemSize = !!previousGetFixedItemSize.current;
      previousGetFixedItemSize.current = getFixedItemSize;

@@ -21,10 +21,18 @@ const mocks = vi.hoisted(() => ({
     readonly preferences?: {
       readonly workspaceSelections?: {
         readonly threads?: { readonly environmentId: string; readonly threadId: string };
+        readonly settings?: { readonly page: string };
       };
     };
   } | null,
-  loadPreferences: vi.fn(async () => ({
+  loadPreferences: vi.fn<
+    () => Promise<{
+      readonly workspaceSelections?: {
+        readonly threads?: { readonly environmentId: string; readonly threadId: string };
+        readonly settings?: { readonly page: string };
+      };
+    }>
+  >(async () => ({
     workspaceSelections: { threads: { environmentId: ENVIRONMENT_ID, threadId: MCP_THREAD_ID } },
   })),
   startOpeningEnvironmentThread: vi.fn(),
@@ -87,12 +95,16 @@ vi.mock("../../../native/NativeWorkspaceColumns", () => ({
   NATIVE_METRICS_TIMEOUT_MS: 0,
   nativeWorkspaceColumnsSupportedFor: () => true,
 }));
-vi.mock("../../../lib/layout", () => ({
-  deriveLayout: ({ width }: { readonly width: number }) => ({
-    variant: width >= 720 ? "expanded" : "compact",
-    usesSplitView: width >= 600,
-  }),
-}));
+vi.mock("../../../lib/layout", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../lib/layout")>();
+  return {
+    ...actual,
+    deriveLayout: ({ width }: { readonly width: number }) => ({
+      variant: width >= 720 ? "expanded" : "compact",
+      usesSplitView: width >= 600,
+    }),
+  };
+});
 // The environment catalog and the chat's snapshot have not loaded yet, as on a cold start.
 vi.mock("../../../connection/catalog", () => ({
   environmentCatalog: { catalogValueAtom: { isReady: false } },
@@ -108,10 +120,12 @@ vi.mock("../../../state/threads", () => ({
 }));
 
 import {
+  currentWorkspaceSelections,
   hydrateWorkspaceSelections,
   launchURLNow,
   launchWorkspaceURL,
   readLaunchLink,
+  recordWorkspaceSelections,
   resetWorkspaceSelectionStoreForTests,
 } from "./workspace-selection-store";
 
@@ -201,5 +215,87 @@ describe("workspace-selection-store", () => {
     void hydrateWorkspaceSelections();
     expect(mocks.startOpeningEnvironmentThread).not.toHaveBeenCalled();
     expect(launchURLNow()).toBeNull();
+  });
+
+  it("lets authoritative loadPreferences beat a stale bootSnapshot seed", async () => {
+    mocks.bootSnapshot = {
+      preferences: {
+        workspaceSelections: {
+          threads: { environmentId: ENVIRONMENT_ID, threadId: "stale-thread" },
+          settings: { page: "SettingsAppearance" },
+        },
+      },
+    };
+    mocks.loadPreferences.mockResolvedValueOnce({
+      workspaceSelections: {
+        threads: { environmentId: ENVIRONMENT_ID, threadId: "fresh-thread" },
+        settings: { page: "SettingsKeyboard" },
+      },
+    });
+
+    const hydration = hydrateWorkspaceSelections();
+    expect(currentWorkspaceSelections().threads?.threadId).toBe("stale-thread");
+    await hydration;
+
+    expect(currentWorkspaceSelections()).toEqual({
+      threads: { environmentId: ENVIRONMENT_ID, threadId: "fresh-thread" },
+      settings: { page: "SettingsKeyboard" },
+    });
+  });
+
+  it("preserves in-session user navigation over loadPreferences while taking authoritative values for other tabs", async () => {
+    let resolvePreferences!: (value: {
+      readonly workspaceSelections?: {
+        readonly threads?: { readonly environmentId: string; readonly threadId: string };
+        readonly settings?: { readonly page: string };
+      };
+    }) => void;
+    mocks.bootSnapshot = {
+      preferences: {
+        workspaceSelections: {
+          threads: { environmentId: ENVIRONMENT_ID, threadId: "stale-thread" },
+          settings: { page: "SettingsAppearance" },
+        },
+      },
+    };
+    mocks.loadPreferences.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolvePreferences = resolve;
+      }),
+    );
+
+    const hydration = hydrateWorkspaceSelections();
+    recordWorkspaceSelections({
+      index: 1,
+      key: "stack",
+      routeNames: ["Home", "Thread"],
+      routes: [
+        { key: "home-1", name: "Home" },
+        {
+          key: "thread-2",
+          name: "Thread",
+          params: { environmentId: ENVIRONMENT_ID, threadId: "user-picked-thread" },
+        },
+      ],
+      stale: false,
+      type: "stack",
+    });
+
+    resolvePreferences({
+      workspaceSelections: {
+        threads: { environmentId: ENVIRONMENT_ID, threadId: "db-thread" },
+        settings: { page: "SettingsKeyboard" },
+      },
+    });
+    await hydration;
+
+    expect(currentWorkspaceSelections()).toEqual({
+      threads: {
+        environmentId: ENVIRONMENT_ID,
+        threadId: "user-picked-thread",
+        key: "thread-2",
+      },
+      settings: { page: "SettingsKeyboard" },
+    });
   });
 });

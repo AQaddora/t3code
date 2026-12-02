@@ -50,6 +50,25 @@ it.each([
     hides: true,
   },
   {
+    name: "waits while workspaceColumnsReady is false even when bootSnapshotReady is true",
+    input: {
+      ...launched,
+      shellCachesRead: false,
+      bootSnapshotReady: true,
+      workspaceColumnsReady: false,
+    },
+    hides: false,
+  },
+  {
+    name: "stops waiting for workspaceColumnsReady at the limit",
+    input: {
+      ...launched,
+      workspaceColumnsReady: false,
+      waitEnded: true,
+    },
+    hides: true,
+  },
+  {
     name: "waits for preferences even after the limit",
     input: { ...launched, preferencesReady: false, waitEnded: true },
     hides: false,

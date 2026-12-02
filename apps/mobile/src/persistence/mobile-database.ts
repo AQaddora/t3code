@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 import * as SQLite from "expo-sqlite";
 import type { SQLiteDatabase } from "expo-sqlite";
 
+import { setProjectFaviconDatabaseProvider } from "../lib/projectFaviconDatabaseCache";
 import { setBootSnapshotDatabaseProvider } from "./boot-snapshot";
 import {
   ClientCacheSummaryRows,
@@ -70,7 +71,9 @@ function resolveOpenDatabaseSync(): ((name: string) => SQLiteDatabase) | null {
 }
 
 function migrateDatabaseSync(database: SQLiteDatabase): void {
-  database.execSync("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+  database.execSync(
+    "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+  );
   const schema = database.getFirstSync<{ readonly user_version: number }>("PRAGMA user_version");
   if ((schema?.user_version ?? 0) < MOBILE_DATABASE_SCHEMA_VERSION) {
     database.withTransactionSync(() => {
@@ -81,7 +84,9 @@ function migrateDatabaseSync(database: SQLiteDatabase): void {
 }
 
 async function migrateDatabaseAsync(database: SQLiteDatabase): Promise<void> {
-  await database.execAsync("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+  await database.execAsync(
+    "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+  );
   const schema = await database.getFirstAsync<{ readonly user_version: number }>(
     "PRAGMA user_version",
   );
@@ -116,10 +121,13 @@ function openMigratedDatabaseSync(): SQLiteDatabase {
 // SQLite once instead of holding two WAL connections to the same file.
 let earlyBootDatabase: SQLiteDatabase | null = null;
 let managedDatabase: SQLiteDatabase | null = null;
+let closingDatabase: SQLiteDatabase | null = null;
 
 /** Returns the open SQLite database synchronously for boot-snapshot reads and flushes, or null. */
 export function getSharedMobileDatabaseSync(): SQLiteDatabase | null {
-  if (managedDatabase !== null) return managedDatabase;
+  if (managedDatabase !== null) {
+    return managedDatabase === closingDatabase ? null : managedDatabase;
+  }
   if (earlyBootDatabase !== null) return earlyBootDatabase;
   try {
     earlyBootDatabase = openMigratedDatabaseSync();
@@ -130,6 +138,7 @@ export function getSharedMobileDatabaseSync(): SQLiteDatabase | null {
 }
 
 setBootSnapshotDatabaseProvider(getSharedMobileDatabaseSync);
+setProjectFaviconDatabaseProvider(getSharedMobileDatabaseSync);
 
 /** Releases an early boot handle if tests swap the underlying SQLite mock. */
 export function resetSharedMobileDatabaseForTests(): void {
@@ -142,6 +151,7 @@ export function resetSharedMobileDatabaseForTests(): void {
     earlyBootDatabase = null;
   }
   managedDatabase = null;
+  closingDatabase = null;
 }
 
 const acquireDatabase = Effect.gen(function* () {
@@ -179,9 +189,7 @@ const makeAvailable = Effect.gen(function* () {
     ),
     (openDatabase) =>
       Effect.sync(() => {
-        if (managedDatabase === openDatabase) {
-          managedDatabase = null;
-        }
+        closingDatabase = openDatabase;
       }).pipe(
         Effect.andThen(
           Effect.tryPromise({
@@ -190,6 +198,16 @@ const makeAvailable = Effect.gen(function* () {
           }),
         ),
         Effect.ignore,
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (closingDatabase === openDatabase) {
+              closingDatabase = null;
+            }
+            if (managedDatabase === openDatabase) {
+              managedDatabase = null;
+            }
+          }),
+        ),
       ),
   );
 

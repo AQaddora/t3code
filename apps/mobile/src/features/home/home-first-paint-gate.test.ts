@@ -66,4 +66,26 @@ describe("home-first-paint-gate", () => {
     expect(isHomeFirstPaintReady()).toBe(true);
     expect(subscribe).not.toHaveBeenCalled();
   });
+
+  it("defers opening until the next idle frame when connected with mode: 'idle'", () => {
+    vi.useFakeTimers();
+    let externalReady = false;
+    const externalListeners = new Set<() => void>();
+    const unsubscribeSignal = connectHomeFirstPaintSignal({
+      getSnapshot: () => externalReady,
+      subscribe: (listener) => {
+        externalListeners.add(listener);
+        return () => externalListeners.delete(listener);
+      },
+      mode: "idle",
+    });
+
+    externalReady = true;
+    for (const listener of externalListeners) listener();
+    expect(isHomeFirstPaintReady()).toBe(false);
+
+    vi.runAllTimers();
+    expect(isHomeFirstPaintReady()).toBe(true);
+    unsubscribeSignal();
+  });
 });

@@ -1,5 +1,9 @@
 import type { SQLiteDatabase } from "expo-sqlite";
 
+import {
+  flushThreadRowHeightPersistence,
+  type ThreadRowHeightSnapshot,
+} from "../features/threads/thread-row-height-cache";
 import type { MobileFontId, MobileMonoFontId } from "../lib/fontFamilies";
 import type { MobileThemeId, MobileThemeMode } from "../lib/mobileTheme";
 import type { WorkspaceSelections } from "./mobile-preferences";
@@ -9,6 +13,8 @@ export const BOOT_SNAPSHOT_SCHEMA_VERSION = 1;
 const WRITE_DEBOUNCE_MS = 250;
 const MAX_HOME_PREVIEW_ROWS = 20;
 const MAX_FAVICON_DATA_URI_CHARS = 4_096;
+const MAX_THREAD_ROW_HEIGHT_BUCKETS = 8;
+const MAX_THREAD_ROW_HEIGHTS_PER_BUCKET = 30;
 
 export interface BootSnapshotShelfPreferences {
   readonly workingShelfEnabled?: boolean;
@@ -65,7 +71,14 @@ export interface BootSnapshotHomeRowPreview {
 }
 
 export interface BootSnapshotHomeFirstScreen {
+  readonly filterKey?: string;
   readonly rows: ReadonlyArray<BootSnapshotHomeRowPreview>;
+  /** Compact top-20 EnvironmentThreadShells for Frame-1 Home rendering before shell caches load. */
+  readonly shells?: ReadonlyArray<unknown>;
+  /** Referenced EnvironmentProjects for `shells` so favicons and project names render on Frame 1. */
+  readonly projects?: ReadonlyArray<unknown>;
+  /** Environments with settlement/snooze enabled when captured, for consistent Frame-1 shelves. */
+  readonly settlementEnvironmentIds?: ReadonlyArray<string>;
   readonly shelfCounts?: Readonly<Record<string, number>>;
   readonly projectLabels?: Readonly<Record<string, string>>;
   readonly favicons?: Readonly<Record<string, string>>;
@@ -92,6 +105,7 @@ export interface BootSnapshot {
   readonly syncCursors?: Readonly<Record<string, BootSnapshotSyncCursor>>;
   readonly homeFirstScreen?: BootSnapshotHomeFirstScreen;
   readonly activeThreadTail?: BootSnapshotActiveThreadTail;
+  readonly threadRowHeights?: ThreadRowHeightSnapshot;
   readonly hasQueuedOutbox?: boolean;
   readonly hasRelayEnvironments?: boolean;
 }
@@ -173,7 +187,23 @@ function boundHomeFirstScreen(screen: BootSnapshotHomeFirstScreen): BootSnapshot
   return {
     ...screen,
     rows,
+    ...(screen.shells !== undefined
+      ? { shells: screen.shells.slice(0, MAX_HOME_PREVIEW_ROWS) }
+      : {}),
+    ...(screen.projects !== undefined
+      ? { projects: screen.projects.slice(0, MAX_HOME_PREVIEW_ROWS) }
+      : {}),
     ...(favicons !== undefined ? { favicons } : {}),
+  };
+}
+
+function boundThreadRowHeights(snapshot: ThreadRowHeightSnapshot): ThreadRowHeightSnapshot {
+  return {
+    version: 1,
+    buckets: snapshot.buckets.slice(-MAX_THREAD_ROW_HEIGHT_BUCKETS).map((bucket) => ({
+      key: bucket.key,
+      heights: bucket.heights.slice(-MAX_THREAD_ROW_HEIGHTS_PER_BUCKET),
+    })),
   };
 }
 
@@ -222,6 +252,10 @@ function mergeSnapshots(current: BootSnapshot | null, patch: Partial<BootSnapsho
           }
         : patch.activeThreadTail
       : base.activeThreadTail;
+  const nextThreadRowHeights =
+    patch.threadRowHeights !== undefined
+      ? boundThreadRowHeights(patch.threadRowHeights)
+      : base.threadRowHeights;
 
   return {
     ...base,
@@ -230,6 +264,7 @@ function mergeSnapshots(current: BootSnapshot | null, patch: Partial<BootSnapsho
     ...(nextSyncCursors !== undefined ? { syncCursors: nextSyncCursors } : {}),
     ...(nextHomeFirstScreen !== undefined ? { homeFirstScreen: nextHomeFirstScreen } : {}),
     ...(nextActiveThreadTail !== undefined ? { activeThreadTail: nextActiveThreadTail } : {}),
+    ...(nextThreadRowHeights !== undefined ? { threadRowHeights: nextThreadRowHeights } : {}),
   };
 }
 
@@ -245,6 +280,7 @@ export function installBootSnapshotAppStateFlush(appState: BootSnapshotAppStateL
   appStateSubscription?.remove();
   const subscription = appState.addEventListener("change", (state) => {
     if (state === "background" || state === "inactive") {
+      flushThreadRowHeightPersistence();
       flushBootSnapshotSync();
     }
   });

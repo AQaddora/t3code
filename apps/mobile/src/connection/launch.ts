@@ -5,9 +5,11 @@ import {
   hydrateWorkspaceSelections,
   readLaunchLink,
 } from "../features/layout/workspace/workspace-selection-store";
+import { configureThreadRowHeightPersistence } from "../features/threads/thread-row-height-cache";
 import {
   installBootSnapshotAppStateFlush,
   readBootSnapshotSync,
+  updateBootSnapshot,
 } from "../persistence/boot-snapshot";
 import { appAtomRegistry } from "../state/atom-registry";
 import { shellCachesReadAtom } from "../state/shell";
@@ -26,6 +28,10 @@ export function startLaunchConnections(): void {
   installBootSnapshotAppStateFlush(AppState);
   // Warm SQLite + boot snapshot synchronously so Frame-0 consumers hit memory cache.
   readBootSnapshotSync();
+  configureThreadRowHeightPersistence({
+    read: () => readBootSnapshotSync()?.threadRowHeights ?? null,
+    write: (snapshot) => updateBootSnapshot({ threadRowHeights: snapshot }),
+  });
   // Restore relay tokens before the registry starts so relay environments connect without Clerk.
   restoreRelaySession();
   // Starts opening a saved iPad active thread synchronously for both sync and async URL paths.

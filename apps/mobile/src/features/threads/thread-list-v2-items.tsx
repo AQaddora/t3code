@@ -73,6 +73,7 @@ import {
 } from "../../state/thread-pr-presentation";
 import { useThreadPr } from "../../state/use-thread-pr";
 import { useHomeRowFirstPaintReady } from "../home/home-first-paint-gate";
+import { useSwipeRowDormant } from "../home/swipe-row-activation";
 import { ThreadSwipeable } from "../home/thread-swipe-actions";
 import { buildThreadTitleRegenerationMenuItems } from "./thread-title-regeneration-menu";
 import { canTurnThreadIntoProject, turnThreadIntoProject } from "./turnThreadIntoProject";
@@ -572,82 +573,13 @@ const DRAFT_TASK_MENU_ACTIONS: MenuAction[] = [
 ];
 
 const NOOP = () => {};
-
-function ThreadListV2PendingRowInteractive(props: {
-  readonly pendingTask: PendingNewTask;
-  readonly isDraft: boolean;
-  readonly fullSwipeWidth?: number;
-  readonly rowAppearance: ReturnType<typeof getThreadListV2RowAppearance>;
-  readonly onDeletePendingTask: (pendingTask: PendingNewTask) => void;
-  readonly onSwipeableWillOpen: (methods: SwipeableMethods) => void;
-  readonly onSwipeableClose: (methods: SwipeableMethods) => void;
-  readonly simultaneousSwipeGesture?: ComponentProps<typeof ThreadSwipeable>["simultaneousWith"];
-  readonly children: ReactNode;
-}) {
-  const { pendingTask, isDraft, onDeletePendingTask, rowAppearance } = props;
-  const { width: windowWidth } = useWindowDimensions();
-  const gt = useGT();
-  const m = useMessages();
-  const deleteLabel = isDraft
-    ? gt("Discard", { $context: "verb, thread action" })
-    : gt("Delete", { $context: "verb, thread action" });
-  const handleDelete = useCallback(
-    () => onDeletePendingTask(pendingTask),
-    [onDeletePendingTask, pendingTask],
-  );
-  const deleteAction = useMemo(
-    () => ({
-      accessibilityLabel: isDraft
-        ? gt("Discard {title}", { title: pendingTask.title })
-        : gt("Delete {title}", { title: pendingTask.title }),
-      destructive: true,
-      icon: "trash" as const,
-      label: deleteLabel,
-      onPress: handleDelete,
-    }),
-    [deleteLabel, gt, handleDelete, isDraft, pendingTask.title],
-  );
-  const handleMenuAction = useCallback(
-    ({ nativeEvent }: { readonly nativeEvent: { readonly event: string } }) => {
-      if (nativeEvent.event === "delete") onDeletePendingTask(pendingTask);
-    },
-    [onDeletePendingTask, pendingTask],
-  );
-  return (
-    <ThreadSwipeable
-      threadKey={pendingTask.key}
-      backgroundColor={rowAppearance.swipeBackgroundColor}
-      containerStyle={rowAppearance.swipeContainerStyle}
-      enableTrackpadSwipe
-      fullSwipeAction="primary"
-      fullSwipeWidth={props.fullSwipeWidth ?? windowWidth - 32}
-      listAnimatesLayout
-      onDelete={handleDelete}
-      onSwipeableClose={props.onSwipeableClose}
-      onSwipeableWillOpen={props.onSwipeableWillOpen}
-      primaryAction={deleteAction}
-      secondaryAction={null}
-      resetKey={pendingTask.key}
-      simultaneousWith={props.simultaneousSwipeGesture}
-      threadTitle={pendingTask.title}
-    >
-      {() => (
-        <Menu
-          actions={(isDraft ? DRAFT_TASK_MENU_ACTIONS : PENDING_TASK_MENU_ACTIONS).map(
-            (action) => ({
-              ...action,
-              title: m(action.title),
-            }),
-          )}
-          onPressAction={handleMenuAction}
-          shouldOpenOnLongPress
-        >
-          {props.children}
-        </Menu>
-      )}
-    </ThreadSwipeable>
-  );
-}
+const EMPTY_MENU_ACTIONS: MenuAction[] = [];
+const DORMANT_PRIMARY_ACTION = {
+  accessibilityLabel: "",
+  icon: "checkmark" as const,
+  label: "",
+  onPress: NOOP,
+};
 
 export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props: {
   readonly pendingTask: PendingNewTask;
@@ -668,7 +600,8 @@ export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props
 }) {
   const { pendingTask, onSelectPendingTask, onDeletePendingTask } = props;
   const firstPaintReady = useHomeRowFirstPaintReady();
-  const { fontScale } = useWindowDimensions();
+  const dormant = useSwipeRowDormant(props.activationKey);
+  const { width: windowWidth, fontScale } = useWindowDimensions();
   const titleTypography = useScaledTextRole("body");
   const metadataTypography = useScaledTextRole("label");
   const projectIconSize = titleTypography.fontSize * 1.25 * fontScale;
@@ -684,7 +617,40 @@ export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props
   const selected = props.selected ?? false;
   const rowAppearance = getThreadListV2RowAppearance(theme, sidebarPane, selected);
   const gt = useGT();
+  const m = useMessages();
   const isDraft = pendingTask.kind === "draft";
+  const handleDelete = useCallback(
+    () => onDeletePendingTask(pendingTask),
+    [onDeletePendingTask, pendingTask],
+  );
+  const deleteAction = useMemo(() => {
+    if (!firstPaintReady) return DORMANT_PRIMARY_ACTION;
+    const deleteLabel = isDraft
+      ? gt("Discard", { $context: "verb, thread action" })
+      : gt("Delete", { $context: "verb, thread action" });
+    return {
+      accessibilityLabel: isDraft
+        ? gt("Discard {title}", { title: pendingTask.title })
+        : gt("Delete {title}", { title: pendingTask.title }),
+      destructive: true,
+      icon: "trash" as const,
+      label: deleteLabel,
+      onPress: handleDelete,
+    };
+  }, [firstPaintReady, gt, handleDelete, isDraft, pendingTask.title]);
+  const pendingMenuActions = useMemo<MenuAction[]>(() => {
+    if (!firstPaintReady) return EMPTY_MENU_ACTIONS;
+    return (isDraft ? DRAFT_TASK_MENU_ACTIONS : PENDING_TASK_MENU_ACTIONS).map((action) => ({
+      ...action,
+      title: m(action.title),
+    }));
+  }, [firstPaintReady, isDraft, m]);
+  const handleMenuAction = useCallback(
+    ({ nativeEvent }: { readonly nativeEvent: { readonly event: string } }) => {
+      if (nativeEvent.event === "delete") onDeletePendingTask(pendingTask);
+    },
+    [onDeletePendingTask, pendingTask],
+  );
   const projectCwd = props.project?.workspaceRoot || null;
   // Drafts only; the reads are shared per-project atoms, and queued rows skip them.
   const projectDefaults = useNewTaskProjectDefaults(isDraft ? props.project : null);
@@ -878,29 +844,40 @@ export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props
           pane={props.pane}
         />
       ) : null}
-      {firstPaintReady ? (
-        <ThreadListV2PendingRowInteractive
-          pendingTask={pendingTask}
-          isDraft={isDraft}
-          fullSwipeWidth={props.fullSwipeWidth}
-          rowAppearance={rowAppearance}
-          onDeletePendingTask={onDeletePendingTask}
-          onSwipeableWillOpen={props.onSwipeableWillOpen}
-          onSwipeableClose={props.onSwipeableClose}
-          simultaneousSwipeGesture={props.simultaneousSwipeGesture}
-        >
-          {rowPressable}
-        </ThreadListV2PendingRowInteractive>
-      ) : (
-        <View collapsable={false} style={rowAppearance.swipeContainerStyle}>
-          {rowPressable}
-        </View>
-      )}
+      <ThreadSwipeable
+        dormant={!firstPaintReady || dormant}
+        enabled={firstPaintReady}
+        threadKey={pendingTask.key}
+        backgroundColor={rowAppearance.swipeBackgroundColor}
+        containerStyle={rowAppearance.swipeContainerStyle}
+        enableTrackpadSwipe
+        fullSwipeAction="primary"
+        fullSwipeWidth={props.fullSwipeWidth ?? windowWidth - 32}
+        listAnimatesLayout
+        onDelete={handleDelete}
+        onSwipeableClose={props.onSwipeableClose}
+        onSwipeableWillOpen={props.onSwipeableWillOpen}
+        primaryAction={deleteAction}
+        secondaryAction={null}
+        resetKey={pendingTask.key}
+        simultaneousWith={props.simultaneousSwipeGesture}
+        threadTitle={pendingTask.title}
+      >
+        {() => (
+          <Menu actions={pendingMenuActions} onPressAction={handleMenuAction} shouldOpenOnLongPress>
+            {rowPressable}
+          </Menu>
+        )}
+      </ThreadSwipeable>
     </>
   );
 });
 
+const EMPTY_SNOOZE_PRESETS: ReadonlyArray<SnoozePreset> = [];
+
 interface ThreadListV2RowInteractiveProps {
+  readonly firstPaintReady: boolean;
+  readonly dormant: boolean;
   readonly thread: EnvironmentThreadShell;
   readonly variant: "card" | "slim";
   readonly snoozedRow: boolean;
@@ -950,6 +927,8 @@ function ThreadListV2RowInteractive(props: ThreadListV2RowInteractiveProps) {
   const gt = useGT();
   const m = useMessages();
   const {
+    firstPaintReady,
+    dormant,
     thread,
     variant,
     snoozedRow,
@@ -1012,21 +991,25 @@ function ThreadListV2RowInteractive(props: ThreadListV2RowInteractiveProps) {
   // The gate's only time-dependent edge is the queued-turn grace window, so its
   // expiry is known without a clock: evaluate at the message's own timestamp.
   // A gate held by runtime status has no expiry, and no clock tick opens it.
-  const snoozeGateExpiryMs = props.snoozeSupported
-    ? resolveThreadListV2SnoozeGateExpiryMs(thread, { now: thread.latestUserMessageAt ?? "" })
-    : null;
+  const snoozeGateExpiryMs =
+    firstPaintReady && props.snoozeSupported
+      ? resolveThreadListV2SnoozeGateExpiryMs(thread, { now: thread.latestUserMessageAt ?? "" })
+      : null;
   // The window is inclusive, so wake just past it.
   const snoozeGateNowMs = useNowAfter(snoozeGateExpiryMs === null ? null : snoozeGateExpiryMs + 1);
-  const snoozeGateNow = new Date(snoozeGateNowMs).toISOString();
-  const swipeActions = resolveThreadListV2SwipeActions({
-    variant,
-    settlementSupported: props.settlementSupported,
-    snoozeSupported: props.snoozeSupported,
-    snoozable: canSnooze(thread, { now: snoozeGateNow }),
-    snoozed: snoozedRow,
-  });
-  const snoozePresets =
-    swipeActions.secondary === "snooze" && props.snoozePresetMinute && props.resolvedSnoozePresets
+  const snoozeGateNow = firstPaintReady ? new Date(snoozeGateNowMs).toISOString() : "";
+  const swipeActions = firstPaintReady
+    ? resolveThreadListV2SwipeActions({
+        variant,
+        settlementSupported: props.settlementSupported,
+        snoozeSupported: props.snoozeSupported,
+        snoozable: canSnooze(thread, { now: snoozeGateNow }),
+        snoozed: snoozedRow,
+      })
+    : { primary: "settle" as const, secondary: null };
+  const snoozePresets = !firstPaintReady
+    ? EMPTY_SNOOZE_PRESETS
+    : swipeActions.secondary === "snooze" && props.snoozePresetMinute && props.resolvedSnoozePresets
       ? props.resolvedSnoozePresets
       : resolveThreadListV2SnoozePresets(
           {
@@ -1036,81 +1019,73 @@ function ThreadListV2RowInteractive(props: ThreadListV2RowInteractiveProps) {
           },
           m,
         );
-  const snoozePresetActions = useMemo<MenuAction[]>(
-    () => [
+  const snoozePresetActions = useMemo<MenuAction[]>(() => {
+    if (!firstPaintReady) return EMPTY_MENU_ACTIONS;
+    return [
       ...snoozePresets.map((preset) => ({
         id: `snooze:${preset.id}`,
         title: preset.label,
         subtitle: preset.whenLabel,
       })),
       { id: "snooze:custom", title: gt("Custom…", { $context: "custom snooze time" }) },
-    ],
-    [gt, snoozePresets],
-  );
-  const reorderMenuItems = useMemo<MenuAction[]>(
-    () =>
-      props.reorderSupported === true
-        ? [
-            { id: "arrange", title: gt("Arrange threads…"), image: "line.3.horizontal" },
-            {
-              id: "move-up",
-              title: gt("Move up"),
-              image: "arrow.up",
-              attributes: { disabled: props.canMoveUp !== true },
-            } satisfies MenuAction,
-            {
-              id: "move-down",
-              title: gt("Move down"),
-              image: "arrow.down",
-              attributes: { disabled: props.canMoveDown !== true },
-            } satisfies MenuAction,
-          ]
-        : [],
-    [gt, props.canMoveDown, props.canMoveUp, props.reorderSupported],
-  );
-  const pinMenuItems = useMemo<MenuAction[]>(
-    () =>
-      props.pinningSupported
-        ? [
-            thread.pinnedAt != null
-              ? {
-                  id: "unpin",
-                  title: gt("Unpin", { $context: "verb, thread action" }),
-                  image: "pin.slash",
-                }
-              : { id: "pin", title: gt("Pin", { $context: "verb, thread action" }), image: "pin" },
-          ]
-        : [],
-    [gt, props.pinningSupported, thread.pinnedAt],
-  );
-  const autoSettleMenuItems = useMemo<MenuAction[]>(
-    () =>
-      props.autoSettleOptOutSupported
-        ? [
-            {
-              id: "auto-settle",
-              title: gt("Auto-settle behavior"),
-              image: "timer",
-              subactions: [
-                {
-                  id: "auto-settle:enabled",
-                  title: gt("Follow settings"),
-                  state: thread.autoSettleDisabledAt == null ? "on" : "off",
-                },
-                {
-                  id: "auto-settle:disabled",
-                  title: gt("Never", { $context: "never auto-settle this thread" }),
-                  state: thread.autoSettleDisabledAt == null ? "off" : "on",
-                },
-              ],
-            } satisfies MenuAction,
-          ]
-        : [],
-    [gt, props.autoSettleOptOutSupported, thread.autoSettleDisabledAt],
-  );
-  const canTurnIntoProject = canTurnThreadIntoProject(thread);
-  const titleMenuItems = useMemo<MenuAction[]>(
-    () => [
+    ];
+  }, [firstPaintReady, gt, snoozePresets]);
+  const reorderMenuItems = useMemo<MenuAction[]>(() => {
+    if (!firstPaintReady || props.reorderSupported !== true) return EMPTY_MENU_ACTIONS;
+    return [
+      { id: "arrange", title: gt("Arrange threads…"), image: "line.3.horizontal" },
+      {
+        id: "move-up",
+        title: gt("Move up"),
+        image: "arrow.up",
+        attributes: { disabled: props.canMoveUp !== true },
+      } satisfies MenuAction,
+      {
+        id: "move-down",
+        title: gt("Move down"),
+        image: "arrow.down",
+        attributes: { disabled: props.canMoveDown !== true },
+      } satisfies MenuAction,
+    ];
+  }, [firstPaintReady, gt, props.canMoveDown, props.canMoveUp, props.reorderSupported]);
+  const pinMenuItems = useMemo<MenuAction[]>(() => {
+    if (!firstPaintReady || !props.pinningSupported) return EMPTY_MENU_ACTIONS;
+    return [
+      thread.pinnedAt != null
+        ? {
+            id: "unpin",
+            title: gt("Unpin", { $context: "verb, thread action" }),
+            image: "pin.slash",
+          }
+        : { id: "pin", title: gt("Pin", { $context: "verb, thread action" }), image: "pin" },
+    ];
+  }, [firstPaintReady, gt, props.pinningSupported, thread.pinnedAt]);
+  const autoSettleMenuItems = useMemo<MenuAction[]>(() => {
+    if (!firstPaintReady || !props.autoSettleOptOutSupported) return EMPTY_MENU_ACTIONS;
+    return [
+      {
+        id: "auto-settle",
+        title: gt("Auto-settle behavior"),
+        image: "timer",
+        subactions: [
+          {
+            id: "auto-settle:enabled",
+            title: gt("Follow settings"),
+            state: thread.autoSettleDisabledAt == null ? "on" : "off",
+          },
+          {
+            id: "auto-settle:disabled",
+            title: gt("Never", { $context: "never auto-settle this thread" }),
+            state: thread.autoSettleDisabledAt == null ? "off" : "on",
+          },
+        ],
+      } satisfies MenuAction,
+    ];
+  }, [firstPaintReady, gt, props.autoSettleOptOutSupported, thread.autoSettleDisabledAt]);
+  const canTurnIntoProject = firstPaintReady && canTurnThreadIntoProject(thread);
+  const titleMenuItems = useMemo<MenuAction[]>(() => {
+    if (!firstPaintReady) return EMPTY_MENU_ACTIONS;
+    return [
       {
         id: "rename",
         title: gt("Rename", { $context: "verb, thread action" }),
@@ -1136,18 +1111,19 @@ function ThreadListV2RowInteractive(props: ThreadListV2RowInteractiveProps) {
             } satisfies MenuAction,
           ]
         : []),
-    ],
-    [
-      canTurnIntoProject,
-      gt,
-      m,
-      props.titleRegenerationSupported,
-      thread.latestRun,
-      thread.runtime,
-      isRegeneratingTitle,
-    ],
-  );
+    ];
+  }, [
+    canTurnIntoProject,
+    firstPaintReady,
+    gt,
+    m,
+    props.titleRegenerationSupported,
+    thread.latestRun,
+    thread.runtime,
+    isRegeneratingTitle,
+  ]);
   const menuActions = useMemo<MenuAction[]>(() => {
+    if (!firstPaintReady) return EMPTY_MENU_ACTIONS;
     const nested = Platform.OS === "ios";
     const localized = (action: MenuAction): MenuAction => ({ ...action, title: m(action.title) });
     const direct: MenuAction[] = [
@@ -1257,6 +1233,7 @@ function ThreadListV2RowInteractive(props: ThreadListV2RowInteractiveProps) {
     autoSettleMenuItems,
     canShareWithGuest,
     canContinueElsewhere,
+    firstPaintReady,
     thread.runtime,
     canUnsettle,
     pinMenuItems,
@@ -1365,6 +1342,13 @@ function ThreadListV2RowInteractive(props: ThreadListV2RowInteractiveProps) {
     ],
   );
   const primaryAction = useMemo(() => {
+    if (!firstPaintReady) {
+      return {
+        ...DORMANT_PRIMARY_ACTION,
+        swipeHint: "",
+        swipeSnoozeHint: "",
+      };
+    }
     if (swipeActions.primary === "archive") {
       return {
         accessibilityLabel: gt("Archive {title}", { title: thread.title }),
@@ -1403,6 +1387,7 @@ function ThreadListV2RowInteractive(props: ThreadListV2RowInteractiveProps) {
           onPress: handleSettle,
         };
   }, [
+    firstPaintReady,
     gt,
     handleArchive,
     handleSettle,
@@ -1413,7 +1398,7 @@ function ThreadListV2RowInteractive(props: ThreadListV2RowInteractiveProps) {
   ]);
   const secondaryAction = useMemo(
     () =>
-      swipeActions.secondary === "snooze"
+      firstPaintReady && swipeActions.secondary === "snooze"
         ? {
             accessibilityLabel: gt("Choose when to snooze {title}", { title: thread.title }),
             icon: "clock" as const,
@@ -1426,30 +1411,40 @@ function ThreadListV2RowInteractive(props: ThreadListV2RowInteractiveProps) {
             onPress: NOOP,
           }
         : null,
-    [gt, handleMenuAction, snoozePresetActions, swipeActions.secondary, thread.title],
+    [
+      firstPaintReady,
+      gt,
+      handleMenuAction,
+      snoozePresetActions,
+      swipeActions.secondary,
+      thread.title,
+    ],
   );
   const canSwipe =
-    canOperateThread || (triageOnly && TRIAGE_MENU_ACTION_IDS.has(swipeActions.primary));
+    firstPaintReady &&
+    (canOperateThread || (triageOnly && TRIAGE_MENU_ACTION_IDS.has(swipeActions.primary)));
   const swipeAccessibilityHint = !canSwipe
     ? gt("Opens the thread")
     : secondaryAction === null
       ? primaryAction.swipeHint
       : primaryAction.swipeSnoozeHint;
+  const effectiveMenuActions = useMemo<MenuAction[]>(() => {
+    if (!canSwipe) return EMPTY_MENU_ACTIONS;
+    return triageOnly
+      ? menuActions.filter((action) => TRIAGE_MENU_ACTION_IDS.has(action.id ?? ""))
+      : menuActions;
+  }, [canSwipe, menuActions, triageOnly]);
 
-  if (!canSwipe) {
-    return (
-      <View collapsable={false} style={rowAppearance.swipeContainerStyle}>
-        {renderRowContent(NOOP, swipeAccessibilityHint)}
-      </View>
-    );
-  }
-
+  // Keep the ThreadSwipeable -> Menu -> RowPressable hierarchy identical across firstPaintReady
+  // and permission transitions so flipping them never unmounts or remounts a row mid-tap.
   return (
     <View collapsable={false}>
       {customSnoozeOpen && (
         <CustomSnoozeSheet onClose={() => setCustomSnoozeOpen(false)} onSnooze={handleSnooze} />
       )}
       <ThreadSwipeable
+        dormant={!canSwipe || dormant}
+        enabled={canSwipe}
         threadKey={`${thread.environmentId}:${thread.id}`}
         backgroundColor={rowAppearance.swipeBackgroundColor}
         compactActions={variant === "slim"}
@@ -1470,11 +1465,7 @@ function ThreadListV2RowInteractive(props: ThreadListV2RowInteractiveProps) {
         {(close) => (
           <Menu
             accessibilityLabel={rowAccessibilityLabel}
-            actions={
-              triageOnly
-                ? menuActions.filter((action) => TRIAGE_MENU_ACTION_IDS.has(action.id ?? ""))
-                : menuActions
-            }
+            actions={effectiveMenuActions}
             onPressAction={handleMenuAction}
             shouldOpenOnLongPress
           >
@@ -1549,6 +1540,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly simultaneousSwipeGesture?: ComponentProps<typeof ThreadSwipeable>["simultaneousWith"];
 }) {
   const firstPaintReady = useHomeRowFirstPaintReady();
+  const dormant = useSwipeRowDormant(props.activationKey);
   const metrics = useThreadRowMetrics();
   const gt = useGT();
   const m = useMessages();
@@ -1906,17 +1898,10 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       </RowPressable>
     );
 
-  // Defer ReanimatedSwipeable, native Menu, and 15+ menu action translations until after first paint.
-  if (!firstPaintReady) {
-    return (
-      <View collapsable={false} style={rowAppearance.swipeContainerStyle}>
-        {rowContent(NOOP, gt("Opens the thread"))}
-      </View>
-    );
-  }
-
   return (
     <ThreadListV2RowInteractive
+      firstPaintReady={firstPaintReady}
+      dormant={dormant}
       thread={thread}
       variant={variant}
       snoozedRow={snoozedRow}

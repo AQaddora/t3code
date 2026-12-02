@@ -41,13 +41,18 @@ import {
   withoutPairingTarget,
 } from "./features/connection/devAutoConnect";
 import { perfProbe } from "./features/development/perf-probe-hooks";
+import { connectHomeFirstPaintSignal } from "./features/home/home-first-paint-gate";
 import {
+  isPostSplashReady,
   launchSplashHomeRowsPending,
   markLaunchNonHomeRoutePainted,
   markPostSplashReady,
+  onPostSplashReady,
   settleLaunchSplashHomeRows,
   splashCanHide,
+  subscribePostSplashReady,
   useLaunchNonHomeRoutePainted,
+  useLaunchSplashHomeBootSnapshotRowsRendered,
   useLaunchSplashHomeRowsPending,
   usePostSplashReady,
 } from "./features/home/home-launch-splash";
@@ -86,6 +91,7 @@ import {
 import { installShowcaseCapture } from "./features/showcase/ShowcaseCaptureCoordinator";
 import { prepareNativeShowcaseCapture } from "./features/showcase/nativeShowcaseScene";
 import { ThreadArrangementHost } from "./features/threads/ThreadArrangementSheet";
+import { isDraftThreadRoute } from "./features/threads/thread-route-state";
 import { GlobalVoiceInputControl } from "./features/voice-input/GlobalVoiceInputControl";
 import { I18nProvider } from "./i18n/I18nProvider";
 import { DEFAULT_LOCALE } from "./i18n/locales";
@@ -101,6 +107,7 @@ import {
   rootNavigationRef,
 } from "./lib/rootNavigation";
 import { useMobileNavigationTheme } from "./lib/useMobileNavigationTheme";
+import { useNativeWorkspaceColumnsReady } from "./native/NativeWorkspaceColumns";
 import { NativeLayoutMetricsProvider } from "./native/native-layout-metrics";
 import { readBootSnapshotSync } from "./persistence/boot-snapshot";
 import { appAtomRegistry } from "./state/atom-registry";
@@ -195,9 +202,13 @@ function handleNavigationStateChange(state: NavigationState | undefined): void {
   resolvePendingThreadPromptLink(state);
   if (state) {
     // A launch that opens another route has no Home rows for the splash to wait for.
-    if (state.routes[state.index]?.name !== "Home") {
+    // Live Thread routes report readiness once ThreadFeed settles; non-Thread routes settle here.
+    const activeRoute = state.routes[state.index];
+    if (activeRoute && activeRoute.name !== "Home") {
       settleLaunchSplashHomeRows();
-      markLaunchNonHomeRoutePainted();
+      if (activeRoute.name !== "Thread" || isDraftThreadRoute(activeRoute)) {
+        markLaunchNonHomeRoutePainted();
+      }
     }
     setAgentNotificationPathname(workspaceLocationFromState(state).pathname);
     recordAppShortcutNavigationState(state);
@@ -219,6 +230,16 @@ const appServiceDisposers: Array<() => void> = [
   installAgentNotificationNavigation(linkToAppPath),
   installAppShortcuts(linkToAppPath),
   installShowcaseCapture(rootPathnameFromState),
+  connectHomeFirstPaintSignal({
+    getSnapshot: isPostSplashReady,
+    subscribe: subscribePostSplashReady,
+    mode: "idle",
+  }),
+  onPostSplashReady(() => {
+    const { reconcileMobilePreferencesFallback } =
+      require("./state/preferences") as typeof import("./state/preferences");
+    void reconcileMobilePreferencesFallback();
+  }),
 ];
 if (outboxNeededAtBoot) {
   const outbox =
@@ -254,7 +275,9 @@ function SplashScreenCoordinator() {
   const { isReady } = useAppearancePreferences();
   const shellCachesRead = useAtomValue(shellCachesReadAtom);
   const homeRowsPending = useLaunchSplashHomeRowsPending();
+  const homeBootSnapshotRowsRendered = useLaunchSplashHomeBootSnapshotRowsRendered();
   const nonHomeRoutePainted = useLaunchNonHomeRoutePainted();
+  const workspaceColumnsReady = useNativeWorkspaceColumnsReady();
   const [waitEnded, setWaitEnded] = useState(false);
   const hidden = useRef(false);
 
@@ -264,10 +287,9 @@ function SplashScreenCoordinator() {
     return () => clearTimeout(timer);
   }, []);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- hides the native splash screen once preferences and first-paint content are ready, then releases deferred services
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- hides the native splash screen once preferences, columns, and first-paint content are ready, then releases deferred services
   useEffect(() => {
-    const bootSnapshotReady =
-      readBootSnapshotSync()?.homeFirstScreen !== undefined || nonHomeRoutePainted;
+    const bootSnapshotReady = homeBootSnapshotRowsRendered || nonHomeRoutePainted;
     const canHide = splashCanHide({
       preferencesReady: isReady,
       shellCachesRead,
@@ -275,16 +297,25 @@ function SplashScreenCoordinator() {
       // this commit, after this render read the store.
       homeRowsPending: homeRowsPending || launchSplashHomeRowsPending(),
       bootSnapshotReady,
+      workspaceColumnsReady,
       waitEnded,
     });
     if (!canHide || hidden.current) return;
     hidden.current = true;
     settleLaunchSplashHomeRows();
-    markPerfProbe("splash-hidden");
+    perfProbe?.mark("splash-hidden");
     void SplashScreen.hide();
     markPostSplashReady();
     setTimeout(installDeferredAppServices, 0);
-  }, [isReady, shellCachesRead, homeRowsPending, nonHomeRoutePainted, waitEnded]);
+  }, [
+    homeBootSnapshotRowsRendered,
+    homeRowsPending,
+    isReady,
+    nonHomeRoutePainted,
+    shellCachesRead,
+    waitEnded,
+    workspaceColumnsReady,
+  ]);
 
   return null;
 }
@@ -353,7 +384,6 @@ function AppContent() {
 
   return (
     <>
-      <SplashScreenCoordinator />
       <QuickActionsLanguage />
       <PostSplashCoordinators />
       <GestureHandlerRootView
@@ -369,6 +399,7 @@ function AppContent() {
             {/* native-stack needs the theme's dark flag to select dark native headers. */}
             <GlobalVoiceInputControl>
               <NativeLayoutMetricsProvider>
+                <SplashScreenCoordinator />
                 <NavigationContainer
                   ref={attachRootNavigation}
                   linking={appLinking}

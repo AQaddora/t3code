@@ -6,6 +6,12 @@ vi.mock("expo-sqlite", () => ({ openDatabaseSync }));
 
 import * as MobileDatabase from "./mobile-database";
 import {
+  clearThreadRowHeightCache,
+  configureThreadRowHeightPersistence,
+  getCachedThreadRowHeight,
+  recordThreadRowHeight,
+} from "../features/threads/thread-row-height-cache";
+import {
   BOOT_SNAPSHOT_SCHEMA_VERSION,
   clearBootSnapshot,
   flushBootSnapshotSync,
@@ -48,6 +54,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  configureThreadRowHeightPersistence(null);
+  clearThreadRowHeightCache();
   resetBootSnapshotMemoryCacheForTests();
   MobileDatabase.resetSharedMobileDatabaseForTests();
   vi.useRealTimers();
@@ -204,6 +212,53 @@ describe("client_boot_snapshot", () => {
     });
 
     flushBootSnapshotSync();
+    disposeAppState();
+  });
+
+  it("bounds threadRowHeights to 8 buckets x 30 rows and flushes them on background", async () => {
+    const { runSync } = await mountSqliteDatabase();
+    const appStateListeners = new Set<(state: string) => void>();
+    const disposeAppState = installBootSnapshotAppStateFlush({
+      addEventListener: (_type, listener) => {
+        appStateListeners.add(listener);
+        return {
+          remove: () => {
+            appStateListeners.delete(listener);
+          },
+        };
+      },
+    });
+    configureThreadRowHeightPersistence({
+      read: () => readBootSnapshotSync()?.threadRowHeights ?? null,
+      write: (snapshot) => updateBootSnapshot({ threadRowHeights: snapshot }),
+    });
+
+    for (let bucket = 0; bucket < 10; bucket += 1) {
+      for (let row = 0; row < 35; row += 1) {
+        recordThreadRowHeight(`env-1:t-${bucket}`, 780, 16, `msg-${row}`, 100 + row);
+      }
+    }
+
+    // Nothing persisted yet (debounced), then backgrounding flushes thread heights into SQLite.
+    expect(runSync).not.toHaveBeenCalled();
+    for (const listener of appStateListeners) listener("background");
+    expect(runSync).toHaveBeenCalledTimes(1);
+
+    resetBootSnapshotMemoryCacheForTests();
+    clearThreadRowHeightCache();
+    configureThreadRowHeightPersistence({
+      read: () => readBootSnapshotSync()?.threadRowHeights ?? null,
+      write: (snapshot) => updateBootSnapshot({ threadRowHeights: snapshot }),
+    });
+
+    const reloaded = readBootSnapshotSync()?.threadRowHeights;
+    expect(reloaded?.buckets).toHaveLength(8);
+    expect(reloaded?.buckets[0]?.key).toBe("env-1:t-2@780@160");
+    expect(reloaded?.buckets[7]?.key).toBe("env-1:t-9@780@160");
+    expect(reloaded?.buckets[7]?.heights).toHaveLength(30);
+    expect(getCachedThreadRowHeight("env-1:t-9", 780, 16, "msg-34")).toBe(134);
+    expect(getCachedThreadRowHeight("env-1:t-9", 780, 16, "msg-0")).toBeUndefined();
+
     disposeAppState();
   });
 });

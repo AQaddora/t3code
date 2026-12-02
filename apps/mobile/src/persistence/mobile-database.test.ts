@@ -1,17 +1,34 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Scope from "effect/Scope";
 import { afterEach, vi } from "vite-plus/test";
 
 const openDatabaseSync = vi.hoisted(() => vi.fn());
+const openDatabaseAsync = vi.hoisted(() => vi.fn());
 
-vi.mock("expo-sqlite", () => ({ openDatabaseSync }));
+vi.mock("expo-sqlite", () => ({
+  get openDatabaseSync() {
+    return openDatabaseSync.getMockImplementation() === undefined &&
+      openDatabaseSync.mock.calls.length === 0 &&
+      useAsyncOpen.value
+      ? undefined
+      : openDatabaseSync;
+  },
+  openDatabaseAsync,
+}));
+
+const useAsyncOpen = vi.hoisted(() => ({ value: false }));
 
 import * as MobileDatabase from "./mobile-database";
 
 afterEach(() => {
+  useAsyncOpen.value = false;
   MobileDatabase.resetSharedMobileDatabaseForTests();
   openDatabaseSync.mockReset();
+  openDatabaseAsync.mockReset();
 });
 
 describe("mobile database", () => {
@@ -94,6 +111,80 @@ describe("mobile database", () => {
       );
       yield* MobileDatabase.make;
       expect(current.execSync.mock.calls.some(([sql]) => sql.includes("CREATE TABLE"))).toBe(false);
+      expect(
+        current.execSync.mock.calls.some(([sql]) => sql.includes("PRAGMA busy_timeout = 5000;")),
+      ).toBe(true);
     }),
+  );
+
+  it.effect("sets PRAGMA busy_timeout = 5000 on the async migration path too", () =>
+    Effect.gen(function* () {
+      useAsyncOpen.value = true;
+      const execAsync = vi.fn(async (_sql: string) => undefined);
+      const asyncDb = {
+        execAsync,
+        getFirstAsync: vi.fn(async () => ({
+          user_version: MobileDatabase.MOBILE_DATABASE_SCHEMA_VERSION,
+        })),
+        withExclusiveTransactionAsync: vi.fn(),
+        closeAsync: vi.fn(async () => undefined),
+      };
+      openDatabaseAsync.mockResolvedValueOnce(asyncDb);
+
+      yield* MobileDatabase.make;
+      expect(
+        execAsync.mock.calls.some(
+          ([sql]) => typeof sql === "string" && sql.includes("PRAGMA busy_timeout = 5000;"),
+        ),
+      ).toBe(true);
+    }),
+  );
+
+  it.effect(
+    "keeps managedDatabase guarded until closeAsync settles so no concurrent handle opens",
+    () =>
+      Effect.gen(function* () {
+        let resolveClose!: () => void;
+        const closePromise = new Promise<void>((resolve) => {
+          resolveClose = resolve;
+        });
+        const firstDb = {
+          execSync: vi.fn(),
+          getFirstSync: vi.fn(() => ({
+            user_version: MobileDatabase.MOBILE_DATABASE_SCHEMA_VERSION,
+          })),
+          withTransactionSync: vi.fn(),
+          closeAsync: vi.fn(() => closePromise),
+        };
+        const secondDb = {
+          execSync: vi.fn(),
+          getFirstSync: vi.fn(() => ({
+            user_version: MobileDatabase.MOBILE_DATABASE_SCHEMA_VERSION,
+          })),
+          withTransactionSync: vi.fn(),
+          closeAsync: vi.fn(async () => undefined),
+        };
+        openDatabaseSync.mockReturnValueOnce(firstDb).mockReturnValueOnce(secondDb);
+
+        const scope = yield* Scope.make();
+        yield* MobileDatabase.make.pipe(Scope.provide(scope));
+        expect(MobileDatabase.getSharedMobileDatabaseSync()).toBe(firstDb);
+        expect(openDatabaseSync).toHaveBeenCalledTimes(1);
+
+        const closingFiber = yield* Effect.forkChild(Scope.close(scope, Exit.void));
+        yield* Effect.yieldNow;
+        expect(firstDb.closeAsync).toHaveBeenCalledTimes(1);
+        // While closeAsync is still pending, sync callers must neither receive the closing handle
+        // nor open a competing SQLite connection.
+        expect(MobileDatabase.getSharedMobileDatabaseSync()).toBeNull();
+        expect(openDatabaseSync).toHaveBeenCalledTimes(1);
+
+        resolveClose();
+        yield* Fiber.join(closingFiber);
+
+        // Once closeAsync settles, a fresh handle can be opened cleanly.
+        expect(MobileDatabase.getSharedMobileDatabaseSync()).toBe(secondDb);
+        expect(openDatabaseSync).toHaveBeenCalledTimes(2);
+      }),
   );
 });

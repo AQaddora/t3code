@@ -18,8 +18,19 @@ import {
 } from "../../state/use-composer-drafts";
 import { resolveCloudPublicConfig } from "./publicConfig";
 import { rememberRelayAccount, restoreRelaySession } from "./relaySessionRestore";
+import { shouldDeferClerkAttach } from "./CloudAuthProvider";
 
 const secureStore = vi.hoisted(() => new Map<string, string>());
+const bootSnapshotMock = vi.hoisted(() => ({
+  current: null as { readonly hasRelayEnvironments?: boolean } | null,
+}));
+
+vi.mock("../../persistence/boot-snapshot", () => ({
+  readBootSnapshotSync: () => bootSnapshotMock.current,
+}));
+vi.mock("../home/home-launch-splash", () => ({
+  onPostSplashReady: vi.fn(() => () => undefined),
+}));
 
 vi.mock("expo-secure-store", () => ({
   getItem: (key: string) => secureStore.get(key) ?? null,
@@ -96,6 +107,7 @@ function fakeClerk(token: string | null = null) {
 afterEach(() => {
   deactivateCloudRelayAccount();
   secureStore.clear();
+  bootSnapshotMock.current = null;
   vi.clearAllMocks();
 });
 
@@ -247,5 +259,37 @@ describe("relay session restored at launch", () => {
     secureStore.set(savedAccountKey, "account-1");
     deactivateCloudRelayAccount();
     expect(secureStore.has(savedAccountKey)).toBe(false);
+  });
+});
+
+describe("shouldDeferClerkAttach", () => {
+  it("does not defer when no boot snapshot exists and no relay session was restored", () => {
+    bootSnapshotMock.current = null;
+    expect(shouldDeferClerkAttach()).toBe(false);
+  });
+
+  it("does not defer when hasRelayEnvironments is unknown or true without a restored relay session", () => {
+    bootSnapshotMock.current = {};
+    expect(shouldDeferClerkAttach()).toBe(false);
+
+    bootSnapshotMock.current = { hasRelayEnvironments: true };
+    expect(shouldDeferClerkAttach()).toBe(false);
+  });
+
+  it("defers when the boot snapshot confirms there are no saved relay environments", () => {
+    bootSnapshotMock.current = { hasRelayEnvironments: false };
+    expect(shouldDeferClerkAttach()).toBe(true);
+  });
+
+  it("defers when restoreRelaySession already restored a relay session", () => {
+    bootSnapshotMock.current = { hasRelayEnvironments: true };
+    secureStore.set("t3code.cloud.relay-account", "account-1");
+    vi.mocked(resolveCloudPublicConfig).mockReturnValueOnce({
+      clerk: { publishableKey: "pk_test", jwtTemplate: null },
+      relay: { url: "https://relay.example.test" },
+      observability: { tracesUrl: null, tracesDataset: null, tracesToken: null },
+    });
+    expect(restoreRelaySession()).toBe(true);
+    expect(shouldDeferClerkAttach()).toBe(true);
   });
 });

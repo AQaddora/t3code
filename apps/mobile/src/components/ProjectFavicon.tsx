@@ -71,11 +71,14 @@ export const ProjectFavicon = memo(function ProjectFavicon(props: {
   );
   const faviconUrl = liveFaviconUrl ?? cachedFaviconUrl;
   const renderableFaviconUrl = isProjectFaviconFallbackUrl(faviconUrl) ? null : faviconUrl;
+  const resourceKey = props.workspaceRoot
+    ? getProjectFaviconResourceKey(props.environmentId, props.workspaceRoot, props.faviconPath)
+    : null;
   // Key remote images by revision so token rotation reuses the cache while changed icons reload.
   const cacheKey =
     renderableFaviconUrl && props.workspaceRoot
       ? renderableFaviconUrl.startsWith("data:")
-        ? getProjectFaviconResourceKey(props.environmentId, props.workspaceRoot, props.faviconPath)
+        ? resourceKey
         : getProjectFaviconCacheKey(props.environmentId, props.workspaceRoot, renderableFaviconUrl)
       : null;
 
@@ -107,8 +110,9 @@ export const ProjectFavicon = memo(function ProjectFavicon(props: {
 
   return (
     <ProjectFaviconImage
-      key={cacheKey}
+      key={resourceKey}
       cacheKey={cacheKey}
+      cachedDataUrl={cachedFaviconUrl}
       faviconUrl={renderableFaviconUrl}
       open={props.open}
       projectTitle={props.projectTitle}
@@ -196,6 +200,7 @@ function ProjectIconGlyphView(props: { readonly glyph: ProjectIconGlyph; readonl
 
 function ProjectFaviconImage(props: {
   readonly cacheKey: string | null;
+  readonly cachedDataUrl: string | null;
   readonly faviconUrl: string | null;
   readonly open?: boolean;
   readonly projectTitle: string;
@@ -213,9 +218,14 @@ function ProjectFaviconImage(props: {
     return beginProjectFaviconRequest(faviconRequest);
   }, [faviconRequest, isDataUri]);
 
+  const [trackedCacheKey, setTrackedCacheKey] = useState(props.cacheKey);
   const [status, setStatus] = useState<"loading" | "loaded" | "error">(() =>
     isDataUri || hasLoadedProjectFavicon(props.cacheKey) ? "loaded" : "loading",
   );
+  if (trackedCacheKey !== props.cacheKey) {
+    setTrackedCacheKey(props.cacheKey);
+    setStatus(isDataUri || hasLoadedProjectFavicon(props.cacheKey) ? "loaded" : "loading");
+  }
 
   const { themeAppearance } = useAppearancePreferences();
   const requestFaviconUrl = faviconRequest?.faviconUrl;
@@ -226,8 +236,16 @@ function ProjectFaviconImage(props: {
         : null,
     [requestFaviconUrl, themeAppearance],
   );
+  const resolvedCachedDataUrl = useMemo(
+    () =>
+      props.cachedDataUrl?.startsWith("data:")
+        ? resolveProjectFaviconColorScheme(props.cachedDataUrl, themeAppearance)
+        : null,
+    [props.cachedDataUrl, themeAppearance],
+  );
 
-  const showImage = faviconRequest !== null && status === "loaded";
+  const hasCachedFallback = resolvedCachedDataUrl !== null;
+  const showImage = faviconRequest !== null && (status === "loaded" || hasCachedFallback);
   const fallbackGlyph = showImage ? null : projectAutoMonogram(props.projectTitle);
 
   return (
@@ -252,12 +270,16 @@ function ProjectFaviconImage(props: {
 
       {faviconRequest !== null ? (
         <Image
-          key={faviconRequest.faviconUrl}
           source={
             inlineFaviconUrl !== null
               ? { uri: inlineFaviconUrl }
-              : { uri: faviconRequest.faviconUrl, cacheKey: faviconRequest.cacheKey }
+              : status === "error" && resolvedCachedDataUrl !== null
+                ? { uri: resolvedCachedDataUrl }
+                : { uri: faviconRequest.faviconUrl, cacheKey: faviconRequest.cacheKey }
           }
+          {...(inlineFaviconUrl === null && resolvedCachedDataUrl !== null
+            ? { placeholder: { uri: resolvedCachedDataUrl } }
+            : {})}
           cachePolicy={inlineFaviconUrl !== null ? "memory" : "memory-disk"}
           recyclingKey={faviconRequest.cacheKey}
           accessibilityLabel={gt("{projectTitle} favicon", { projectTitle: props.projectTitle })}

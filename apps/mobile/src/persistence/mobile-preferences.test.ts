@@ -103,6 +103,9 @@ function makeTestStores() {
   return {
     layer,
     getItem,
+    setItem,
+    removeItem,
+    secureValues,
     loadPreferencesJson,
     savePreferencesJson,
     setDbAvailable: (available: boolean) => {
@@ -132,6 +135,64 @@ describe("mobile preferences store", () => {
       // Keychain fallback must not be touched when SQLite succeeded.
       expect(env.getItem).not.toHaveBeenCalled();
     }),
+  );
+
+  it.effect(
+    "recovers newer Keychain fallback preferences via reconcileFallback without blocking boot load",
+    () =>
+      Effect.gen(function* () {
+        const env = makeTestStores();
+        env.setDbPreferences({ themeMode: "light", baseFontSize: 16 }, 100);
+        env.secureValues.set(
+          "t3code.preferences.fallback",
+          JSON.stringify({
+            payload: JSON.stringify({ themeMode: "dark", baseFontSize: 20 }),
+            updatedAt: 200,
+          }),
+        );
+
+        const store = yield* MobilePreferences.MobilePreferencesStore.pipe(
+          Effect.provide(env.layer),
+        );
+
+        // Cold-boot load reads SQLite immediately without touching Keychain.
+        expect(yield* store.load).toEqual({ themeMode: "light", baseFontSize: 16 });
+        expect(env.getItem).not.toHaveBeenCalled();
+
+        // Post-splash reconciliation writes the newer fallback back to SQLite, refreshes cache, and clears Keychain.
+        const reconciled = yield* store.reconcileFallback;
+        expect(reconciled).toEqual(Option.some({ themeMode: "dark", baseFontSize: 20 }));
+        expect(yield* store.load).toEqual({ themeMode: "dark", baseFontSize: 20 });
+        expect(env.getDbPreferences()).toEqual({ themeMode: "dark", baseFontSize: 20 });
+        expect(env.secureValues.has("t3code.preferences.fallback")).toBe(false);
+        expect(readBootSnapshotSync()?.preferences?.themeMode).toBe("dark");
+      }),
+  );
+
+  it.effect(
+    "drops a stale Keychain fallback during reconcileFallback without overwriting SQLite",
+    () =>
+      Effect.gen(function* () {
+        const env = makeTestStores();
+        env.setDbPreferences({ themeMode: "dark", baseFontSize: 21 }, 300);
+        env.secureValues.set(
+          "t3code.preferences.fallback",
+          JSON.stringify({
+            payload: JSON.stringify({ themeMode: "light", baseFontSize: 15 }),
+            updatedAt: 200,
+          }),
+        );
+
+        const store = yield* MobilePreferences.MobilePreferencesStore.pipe(
+          Effect.provide(env.layer),
+        );
+        expect(yield* store.load).toEqual({ themeMode: "dark", baseFontSize: 21 });
+
+        const reconciled = yield* store.reconcileFallback;
+        expect(reconciled).toEqual(Option.none());
+        expect(env.getDbPreferences()).toEqual({ themeMode: "dark", baseFontSize: 21 });
+        expect(env.secureValues.has("t3code.preferences.fallback")).toBe(false);
+      }),
   );
 
   it.effect(

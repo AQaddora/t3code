@@ -13,25 +13,21 @@ const cloudConfig = resolveCloudPublicConfig();
 // Build-time constant: null when this build has no cloud config.
 const publishableKey = cloudConfig.relay.url ? cloudConfig.clerk.publishableKey : null;
 
-let clerkAttached = false;
-
 /**
  * True when Clerk's account listener can wait until after the splash screen hides: either a
- * relay session was already restored synchronously at boot, or the snapshot shows no saved
- * relay environments that need Clerk immediately.
+ * relay session was already restored synchronously at boot, or the snapshot explicitly confirms
+ * there are no saved relay environments that need Clerk immediately.
  */
 export function shouldDeferClerkAttach(): boolean {
   if (hasRestoredRelaySession()) return true;
   const snapshot = readBootSnapshotSync();
-  return snapshot?.hasRelayEnvironments !== true;
+  return snapshot !== null && snapshot.hasRelayEnvironments === false;
 }
 
-function attachClerkInstance(key: string): void {
-  if (clerkAttached) return;
-  clerkAttached = true;
+function attachClerkInstance(key: string): () => void {
   const { getClerkInstance } = require("@clerk/expo") as ClerkExpoModule;
   const { cloudAccountService } = require("./cloudAccountService") as CloudAccountServiceModule;
-  cloudAccountService.attach(getClerkInstance({ publishableKey: key }));
+  return cloudAccountService.attach(getClerkInstance({ publishableKey: key }));
 }
 
 export function CloudAuthProvider(props: { readonly children: ReactNode }) {
@@ -44,9 +40,19 @@ export function CloudAuthProvider(props: { readonly children: ReactNode }) {
       return;
     }
     if (shouldDeferClerkAttach()) {
-      return onPostSplashReady(() => attachClerkInstance(publishableKey));
+      let detach: (() => void) | null = null;
+      let cancelled = false;
+      const cancelPending = onPostSplashReady(() => {
+        if (cancelled) return;
+        detach = attachClerkInstance(publishableKey);
+      });
+      return () => {
+        cancelled = true;
+        cancelPending();
+        detach?.();
+      };
     }
-    attachClerkInstance(publishableKey);
+    return attachClerkInstance(publishableKey);
   }, []);
 
   if (!publishableKey) {

@@ -7,43 +7,52 @@ import {
   type ProjectFaviconTarget,
 } from "@t3tools/client-runtime/project-favicon-cache";
 import { getProjectFaviconResourceKey } from "@t3tools/shared/projectFavicon";
+import type { SQLiteDatabase } from "expo-sqlite";
 import * as Effect from "effect/Effect";
 
-import * as MobileDatabase from "../persistence/mobile-database";
+import type * as MobileDatabase from "../persistence/mobile-database-service";
 
-const DATABASE_NAME = "t3code-client.db";
 const CACHE_KIND = "project-favicon";
 const CACHE_SCHEMA_VERSION = 1;
 const IMAGE_DATA_URL_PATTERN =
   /^data:image\/(?:png|jpeg|gif|webp|avif|svg\+xml|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/]+={0,2}$/;
 
+type FaviconDatabaseProvider = () => SQLiteDatabase | null;
+
 let database: MobileDatabase.MobileDatabase["Service"] | undefined;
+let databaseProvider: FaviconDatabaseProvider | null = null;
 const syncDataUrls = new Map<string, string>();
 let syncHydrated = false;
 let syncPayloadReader: (() => ReadonlyArray<string>) | null = null;
 
+/** Registers the shared SQLite handle provider (called automatically by mobile-database.ts). */
+export function setProjectFaviconDatabaseProvider(provider: FaviconDatabaseProvider | null): void {
+  databaseProvider = provider;
+}
+
+function getSharedDatabaseSync(): SQLiteDatabase | null {
+  if (databaseProvider !== null) return databaseProvider();
+  const isVitest = typeof process !== "undefined" && Boolean(process.env?.VITEST);
+  if (isVitest) return null;
+  try {
+    const mobileDb =
+      require("../persistence/mobile-database") as typeof import("../persistence/mobile-database");
+    return mobileDb.getSharedMobileDatabaseSync();
+  } catch {
+    return null;
+  }
+}
+
 function readPayloadsFromSqliteSync(): ReadonlyArray<string> {
   try {
-    // Loaded lazily so Node/Vitest environments without native expo-sqlite silently fall back.
-    const sqlite = require("expo-sqlite") as {
-      readonly openDatabaseSync?: (name: string) => {
-        readonly getAllSync: <T>(sql: string, ...params: ReadonlyArray<unknown>) => T[];
-        readonly closeSync?: () => void;
-      };
-    };
-    if (typeof sqlite?.openDatabaseSync !== "function") return [];
-    const db = sqlite.openDatabaseSync(DATABASE_NAME);
-    try {
-      const rows = db.getAllSync<{ readonly payload: string }>(
-        "SELECT payload FROM client_cache WHERE kind = ? ORDER BY updated_at",
-        CACHE_KIND,
-      );
-      return rows.map((row) => row.payload);
-    } finally {
-      try {
-        db.closeSync?.();
-      } catch {}
-    }
+    // Reuse the shared WAL / busy_timeout SQLite handle rather than opening a competing connection.
+    const db = getSharedDatabaseSync();
+    if (db === null) return [];
+    const rows = db.getAllSync<{ readonly payload: string }>(
+      "SELECT payload FROM client_cache WHERE kind = ? ORDER BY updated_at",
+      CACHE_KIND,
+    );
+    return rows.map((row) => row.payload);
   } catch {
     return [];
   }
@@ -82,7 +91,7 @@ function hydrateSyncDataUrlsOnce(): void {
 
 /**
  * Synchronously reads a cached project favicon `data:` URI from the in-memory mirror,
- * hydrating once from SQLite via `openDatabaseSync` on first access so Home Frame 1 renders
+ * hydrating once from the shared SQLite handle on first access so Home Frame 1 renders
  * cached icons without Effect Atom/Stream allocation.
  */
 export function peekProjectFaviconDataUrlSync(target: ProjectFaviconTarget): string | null {

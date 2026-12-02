@@ -62,21 +62,24 @@ export function subscribeHomeFirstPaintReady(listener: () => void): () => void {
 
 /**
  * Integration hook to tie this gate to an external readiness signal (such as `postSplashReadyAtom`).
- * Once the external signal reports `true`, the gate flips `true` permanently.
+ * When `mode` is `"idle"`, opening waits for the next idle frame (`scheduleHomeFirstPaintReady`);
+ * otherwise it flips immediately.
  */
 export function connectHomeFirstPaintSignal(source: {
   readonly getSnapshot: () => boolean;
   readonly subscribe: (listener: () => void) => () => void;
+  readonly mode?: "immediate" | "idle";
 }): () => void {
   externalUnsubscribe?.();
   externalUnsubscribe = null;
+  const open = source.mode === "idle" ? scheduleHomeFirstPaintReady : markHomeFirstPaintReady;
   if (source.getSnapshot()) {
-    markHomeFirstPaintReady();
+    open();
     return () => {};
   }
   const unsubscribe = source.subscribe(() => {
     if (source.getSnapshot()) {
-      markHomeFirstPaintReady();
+      open();
       unsubscribe();
       if (externalUnsubscribe === unsubscribe) externalUnsubscribe = null;
     }
