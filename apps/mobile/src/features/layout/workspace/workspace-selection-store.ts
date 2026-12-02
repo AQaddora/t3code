@@ -5,6 +5,7 @@ import * as Linking from "expo-linking";
 import { AppState, Dimensions, Platform } from "react-native";
 
 import { environmentCatalog } from "../../../connection/catalog";
+import { refreshActiveLaunchHint } from "../../../connection/launch-hint";
 import { deriveLayout, windowHasColumnsBeforeMetrics } from "../../../lib/layout";
 import { rootStackState, type RootStackNavigation } from "../../../lib/root-stack-reset";
 import {
@@ -93,12 +94,14 @@ function save() {
   const writing = selections;
   if (saved === writing) {
     flushBootSnapshotSync();
+    refreshActiveLaunchHint();
     return;
   }
   updateBootSnapshot({
     preferences: { workspaceSelections: withoutRouteKeys(writing) },
   });
   flushBootSnapshotSync();
+  refreshActiveLaunchHint();
   // Marked saved only once written, so a failed write is retried on the next background.
   void savePreferencesPatch({ workspaceSelections: writing })
     .then(() => {
@@ -193,6 +196,7 @@ export function recordWorkspaceSelections(state: NavigationState | undefined) {
   updateBootSnapshot({
     preferences: { workspaceSelections: withoutRouteKeys(next) },
   });
+  refreshActiveLaunchHint();
 }
 
 function environmentRemoved(environmentId: string) {

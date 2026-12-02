@@ -34,6 +34,7 @@ import {
   attachProjectFaviconDatabase,
   projectFaviconDatabaseCache,
 } from "../lib/projectFaviconDatabaseCache";
+import { forgetEnvironmentLaunchHint, refreshLaunchHintForEnvironment } from "./launch-hint";
 
 const yieldToScrollIdle = yieldToHostTimer.pipe(Effect.andThen(waitUntilScrollIdle));
 
@@ -329,6 +330,7 @@ const makeInternal = Effect.fn("MobileEnvironmentCacheStore.make")(function* () 
           },
         },
       });
+      refreshLaunchHintForEnvironment(environmentId);
       yield* waitUntilScrollIdle;
       const payload = yield* serverConfigEncoder
         .encodeDigest({
@@ -362,6 +364,7 @@ const makeInternal = Effect.fn("MobileEnvironmentCacheStore.make")(function* () 
             [environmentId]: rest,
           },
         });
+        refreshLaunchHintForEnvironment(environmentId);
       }
       yield* database
         .removeCache(environmentId, "server-config", "config-digest")
@@ -427,6 +430,7 @@ const makeInternal = Effect.fn("MobileEnvironmentCacheStore.make")(function* () 
             },
           },
         });
+        refreshLaunchHintForEnvironment(environmentId);
       },
     ),
     loadThread: Effect.fn("MobileEnvironmentCache.loadThread")((environmentId, threadId) =>
@@ -483,6 +487,7 @@ const makeInternal = Effect.fn("MobileEnvironmentCacheStore.make")(function* () 
           },
         },
       });
+      refreshLaunchHintForEnvironment(environmentId);
     }),
     removeThread: Effect.fn("MobileEnvironmentCache.removeThread")((environmentId, threadId) => {
       threadWriteOrder.removeThread(environmentId, threadId);
@@ -567,6 +572,7 @@ const makeInternal = Effect.fn("MobileEnvironmentCacheStore.make")(function* () 
       threadWriteOrder.clearEnvironment(environmentId);
       memoryServerConfigDigests.delete(environmentId);
       clearBootSnapshotEnvironment(environmentId);
+      forgetEnvironmentLaunchHint(environmentId);
       return Effect.promise(() => projectFaviconDatabaseCache.clearEnvironment(environmentId)).pipe(
         Effect.andThen(database.clearEnvironmentCache(environmentId)),
         Effect.mapError(mapDatabaseError("clear-environment")),

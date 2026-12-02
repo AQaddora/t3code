@@ -1,4 +1,5 @@
 import { Connection, EnvironmentRegistry } from "@t3tools/client-runtime/connection";
+import { HeaderSocketValidated } from "@t3tools/client-runtime/rpc";
 import type { PullRequestDiffLoader } from "@t3tools/client-runtime/state/pull-requests";
 import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
 import {
@@ -19,9 +20,11 @@ import { hotSwappableAtomRuntime } from "../lib/hot-swappable-atom-runtime";
 import * as Runtime from "../lib/runtime";
 import { readBootSnapshotSync, updateBootSnapshot } from "../persistence/boot-snapshot";
 import * as MobileStorage from "../persistence/mobile-storage";
+import * as NativeWebSocket from "../native/nativeWebSocket";
 import { appAtomRegistry } from "../state/atom-registry";
 import { markPerfProbe } from "./app-state-wakeups";
 import * as BackgroundActivity from "./background-activity";
+import { MOBILE_RPC_SESSION_OPTIONS, recordValidatedHeaderSocket } from "./launch-hint";
 import * as ConnectionPlatform from "./platform";
 
 declare const module: { readonly hot?: FoundationHotModule } | undefined;
@@ -122,34 +125,34 @@ type ConnectionLayerSource =
   | typeof layerPostSplashBackgroundActivityReporter
   | typeof layerFirstRequestQueuedMark;
 
-const layerMobileSyncRefs = Layer.succeed(EnvironmentRegistry.LastConnectedRoutes, {
-  get: Effect.fn("EnvironmentRegistry.LastConnectedRoutes.get")((environmentId) =>
-    Effect.sync(() => readBootSnapshotSync()?.lastConnectedRoutes?.[environmentId]),
+const layerMobileSyncRefs = Layer.mergeAll(
+  Layer.succeed(EnvironmentRegistry.LastConnectedRoutes, {
+    get: Effect.fn("EnvironmentRegistry.LastConnectedRoutes.get")((environmentId) =>
+      Effect.sync(() => readBootSnapshotSync()?.lastConnectedRoutes?.[environmentId]),
+    ),
+    remember: Effect.fn("EnvironmentRegistry.LastConnectedRoutes.remember")(
+      (environmentId, routeId) =>
+        Effect.sync(() => {
+          if (readBootSnapshotSync()?.lastConnectedRoutes?.[environmentId] === routeId) return;
+          updateBootSnapshot({
+            lastConnectedRoutes: {
+              [environmentId]: routeId,
+            },
+          });
+        }),
+    ),
+  }),
+  Layer.succeed(HeaderSocketValidated, (input) =>
+    Effect.sync(() => recordValidatedHeaderSocket(input)),
   ),
-  remember: Effect.fn("EnvironmentRegistry.LastConnectedRoutes.remember")(
-    (environmentId, routeId) =>
-      Effect.sync(() => {
-        if (readBootSnapshotSync()?.lastConnectedRoutes?.[environmentId] === routeId) return;
-        updateBootSnapshot({
-          lastConnectedRoutes: {
-            [environmentId]: routeId,
-          },
-        });
-      }),
-  ),
-});
+);
 
 const layerProvidedClientConnection = layerSnapshotLoader.pipe(
   Layer.provideMerge(
     Connection.layerWithOptions({
       routeOrder: Platform.OS === "android" ? "saved" : "responsive",
-      omitKeybindings: true,
-      usageLimitSources: true,
-      hostPressure: true,
-      usageLimitsCommand: true,
-      providerCatalogsOnDemand: true,
-      providerCatalogDigests: true,
-      providerStatusDeltas: true,
+      upgradeHeaders: NativeWebSocket.supportsUpgradeHeaders,
+      ...MOBILE_RPC_SESSION_OPTIONS,
       // Halves idle pings. The timeout is checked on ping ticks, after an unanswered ping
       // and 15 s with no frame: within 25 s of the last frame (20 s at the 5 s default),
       // and a host stalled for 10 s can lose the socket (15 s at the default).

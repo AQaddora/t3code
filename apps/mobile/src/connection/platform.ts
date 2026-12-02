@@ -25,6 +25,7 @@ import * as MobileStorage from "../persistence/mobile-storage";
 import { appAtomRegistry } from "../state/atom-registry";
 import { createMobileAppStateWakeupTracker } from "./app-state-wakeups";
 import * as EnvironmentOwnedDataCleanup from "./environment-owned-data-cleanup";
+import { refreshActiveLaunchHint } from "./launch-hint";
 import * as NetworkStatus from "./network-status";
 import * as ConnectionStorage from "./storage";
 
@@ -104,7 +105,10 @@ const layerWakeups = Wakeups.layer({
                 }
                 return Date.now();
               },
-              onBackground: flushBootSnapshotSync,
+              onBackground: () => {
+                flushBootSnapshotSync();
+                refreshActiveLaunchHint();
+              },
               onWakeup: (wakeup) => {
                 Queue.offerUnsafe(queue, wakeup);
               },

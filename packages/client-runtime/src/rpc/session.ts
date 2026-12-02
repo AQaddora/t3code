@@ -360,10 +360,29 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         } else {
           pendingBootstrapPayloads = bootstrapPayloads;
         }
-        opened.addEventListener("message", () => {
+        const countMessage = () => {
           inboundFrames += 1;
           awaitingReply = false;
-        });
+        };
+        const isEarlyClaimed =
+          bootstrapPayloads !== undefined ||
+          ("earlyClaimed" in opened && opened.earlyClaimed === true);
+        if (!isEarlyClaimed) {
+          opened.addEventListener("message", countMessage);
+        } else {
+          // Defer attaching the frame counter until Socket.fromWebSocket attaches its message
+          // listener so an early-claimed socket cannot flush buffered frames before the reader
+          // subscribes if the fiber yields between acquire and addEventListener.
+          const originalAddEventListener = opened.addEventListener.bind(opened);
+          let countingAttached = false;
+          opened.addEventListener = (type, listener, listenerOptions) => {
+            if (type === "message" && !countingAttached) {
+              countingAttached = true;
+              originalAddEventListener("message", countMessage);
+            }
+            return originalAddEventListener(type, listener, listenerOptions);
+          };
+        }
         return opened;
       } finally {
         Deferred.doneUnsafe(socketCreated, Exit.void);
