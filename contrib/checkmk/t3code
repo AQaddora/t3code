@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+"""Checkmk local check for T3 Code background services on Linux hosts.
+
+Unofficial; not affiliated with or maintained by T3 Tools, Inc. See README.md beside this file.
+
+For every user with a T3 Code systemd user service it reports four services:
+
+  t3code_<user>           systemd state, start-at-boot (enabled + linger), restarts, pending restart
+  t3code_<user>_endpoint  the server answers /.well-known/t3/environment, with its version
+  t3code_<user>_exposure  which addresses the server listens on (CRIT on a public address)
+  t3code_<user>_memory    memory protection, as `t3 service protect` sets it up, and memory use
+
+It reads systemd, /proc, /sys and the server's descriptor endpoint directly, so it never starts the
+`t3` CLI and never opens the T3 Code database. Runs as root under the Checkmk agent; standard
+library only, Python 3.8+.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+UNIT = "t3code.service"
+DEFAULT_PORT = 3773
+OK, WARN, CRIT, UNKNOWN = 0, 1, 2, 3
+TAILNET_NETWORKS = (
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fd7a:115c:a1e0::/48"),
+)
+SHOW_PROPERTIES = (
+    "LoadState",
+    "ActiveState",
+    "SubState",
+    "Result",
+    "UnitFileState",
+    "NRestarts",
+    "MainPID",
+    "ControlGroup",
+    "ActiveEnterTimestampMonotonic",
+)
+DEFAULT_CONFIG = {
+    "USERS": "",
+    "WILDCARD_STATE": "1",
+    "PUBLIC_STATE": "2",
+    "UNPROTECTED_STATE": "1",
+    "RESTARTS_WARN": "3",
+    "RESTARTS_CRIT": "10",
+    "RESPONSE_WARN": "1.0",
+    "RESPONSE_CRIT": "3.0",
+    "TIMEOUT": "5",
+}
+
+
+@dataclass
+class Listener:
+    host: str
+    port: int
+    pids: Set[int]
+
+
+@dataclass
+class Facts:
+    user: str
+    t3_home: str
+    linger: bool
+    show: Optional[Dict[str, str]]
+    show_error: str
+    env: Dict[str, str]
+    env_world_readable: bool
+    listeners: List[Listener]
+    service_pids: Set[int]
+    restart_pending: bool
+    probe_url: str
+    descriptor: Optional[dict]
+    descriptor_error: str
+    response_time: Optional[float]
+    memory_controller: bool
+    unprotected: Optional[str]
+    memory_current: Optional[int]
+    oom_score_adj: Optional[int]
+    uptime: Optional[float]
+
+
+@dataclass
+class Result:
+    state: int
+    name: str
+    text: str
+    metrics: List[str] = field(default_factory=list)
+    details: List[str] = field(default_factory=list)
+
+    def line(self) -> str:
+        metrics = "|".join(self.metrics) if self.metrics else "-"
+        text = " ".join(self.text.split())
+        details = "".join("\\n" + " ".join(detail.split()) for detail in self.details)
+        return f"{self.state} {self.name} {metrics} {text}{details}"
+
+
+# ---------------------------------------------------------------------------------------------
+# Parsing (pure)
+
+
+def parse_kv(text: str) -> Dict[str, str]:
+    """KEY=VALUE lines, as in service.env and t3code.cfg. Values are literal; quotes are removed."""
+    values: Dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[key.strip()] = value
+    return values
+
+
+def parse_show(text: str) -> Dict[str, str]:
+    return parse_kv(text)
+
+
+def unit_t3_home(unit_text: str, home: str) -> str:
+    match = re.search(r"^Environment=\"?T3CODE_HOME=([^\"\n]+)\"?\s*$", unit_text, re.MULTILINE)
+    return match.group(1).strip() if match else os.path.join(home, ".t3")
+
+
+def split_address(local: str) -> Tuple[str, int]:
+    host, _, port = local.rpartition(":")
+    host = host.strip("[]").split("%", 1)[0]
+    return host, int(port)
+
+
+def parse_ss(text: str) -> List[Listener]:
+    """`ss -ltnpH` output."""
+    listeners = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        try:
+            host, port = split_address(fields[3])
+        except ValueError:
+            continue
+        pids = {int(pid) for pid in re.findall(r"pid=(\d+)", line)}
+        listeners.append(Listener(host, port, pids))
+    return listeners
+
+
+def classify(host: str) -> str:
+    if host in ("", "*"):
+        return "all interfaces"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return "public"
+    if address.is_unspecified:
+        return "all interfaces"
+    if address.is_loopback:
+        return "loopback"
+    if any(address in network for network in TAILNET_NETWORKS):
+        return "tailnet"
+    if address.is_private or address.is_link_local:
+        return "private"
+    return "public"
+
+
+def url_host(host: str) -> str:
+    if classify(host) == "all interfaces":
+        return "::1" if ":" in host else "127.0.0.1"
+    return host
+
+
+def descriptor_url(host: str, port: int) -> str:
+    target = url_host(host)
+    if ":" in target:
+        target = f"[{target}]"
+    return f"http://{target}:{port}/.well-known/t3/environment"
+
+
+def first_unprotected(levels: Sequence[Tuple[str, str, str]]) -> Optional[str]:
+    """Same walk as `t3 service status`: the first cgroup on the service's path that grants
+    neither memory.low nor memory.min. `levels` is (name, memory.low, memory.min), outermost first."""
+    for name, low, minimum in levels:
+        if low in ("", "0") and minimum in ("", "0"):
+            return name
+    return None
+
+
+# ---------------------------------------------------------------------------------------------
+# Evaluation (pure)
+
+
+def evaluate(facts: Facts, config: Dict[str, str]) -> List[Result]:
+    prefix = "t3code_" + re.sub(r"[^A-Za-z0-9_.-]", "_", facts.user)
+    return [
+        _service(prefix, facts, config),
+        _endpoint(prefix, facts, config),
+        _exposure(prefix, facts, config),
+        _memory(prefix, facts, config),
+    ]
+
+
+def _service(prefix: str, facts: Facts, config: Dict[str, str]) -> Result:
+    if facts.show is None:
+        return Result(
+            CRIT,
+            prefix,
+            f"cannot read the systemd user manager of {facts.user}: {facts.show_error}",
+            details=["Lingering must be on so the manager runs without a login session."],
+        )
+    show = facts.show
+    state, problems, details = OK, [], []
+    active = show.get("ActiveState", "unknown")
+    restarts = int(show.get("NRestarts") or 0)
+    if active != "active":
+        state = CRIT
+        problems.append(f"{active} ({show.get('SubState', '?')}, result {show.get('Result', '?')})")
+        hint = f"Read ~{facts.user}/.t3/userdata/logs/boot-service.log, then run `t3 service restart` as {facts.user}."
+        if show.get("Result") == "start-limit-hit":
+            hint += " systemd gave up after repeated failures; a bound address missing at boot is a common cause."
+        details.append(hint)
+    if show.get("UnitFileState") != "enabled":
+        state = max(state, WARN)
+        problems.append(f"not enabled at boot ({show.get('UnitFileState') or 'unknown'})")
+    if not facts.linger:
+        state = max(state, WARN)
+        problems.append("lingering off")
+        details.append(f"Run `sudo loginctl enable-linger {facts.user}`.")
+    warn, crit = int(config["RESTARTS_WARN"]), int(config["RESTARTS_CRIT"])
+    if restarts >= crit:
+        state = max(state, CRIT)
+        problems.append(f"{restarts} restarts")
+    elif restarts >= warn:
+        state = max(state, WARN)
+        problems.append(f"{restarts} restarts")
+    if facts.restart_pending:
+        state = max(state, WARN)
+        problems.append("restart pending")
+        details.append(f"A newer version is installed; run `t3 service restart` as {facts.user}.")
+    summary = "running" if active == "active" else "not running"
+    if facts.uptime is not None and active == "active":
+        summary += f" for {_duration(facts.uptime)}"
+    text = summary + ("; " + "; ".join(problems) if problems else "")
+    metrics = [f"restarts={restarts};{warn};{crit};0"]
+    if facts.uptime is not None:
+        metrics.append(f"uptime={int(facts.uptime)}")
+    return Result(state, prefix, text, metrics, details)
+
+
+def _endpoint(prefix: str, facts: Facts, config: Dict[str, str]) -> Result:
+    name = prefix + "_endpoint"
+    if facts.descriptor is None:
+        return Result(CRIT, name, f"no answer from {facts.probe_url}: {facts.descriptor_error}")
+    descriptor = facts.descriptor
+    parts = [f"t3@{descriptor.get('serverVersion', '?')}"]
+    if "orchestrationProtocolVersion" in descriptor:
+        parts.append(f"protocol {descriptor['orchestrationProtocolVersion']}")
+    if "databaseMigration" in descriptor:
+        parts.append(f"database {descriptor['databaseMigration']}")
+    warn, crit = float(config["RESPONSE_WARN"]), float(config["RESPONSE_CRIT"])
+    state, metrics = OK, []
+    if facts.response_time is not None:
+        parts.append(f"{facts.response_time:.3f} s")
+        metrics.append(f"response_time={facts.response_time:.4f};{warn};{crit};0")
+        if facts.response_time >= crit:
+            state = CRIT
+        elif facts.response_time >= warn:
+            state = WARN
+    return Result(state, name, "answers: " + ", ".join(parts), metrics, [facts.probe_url])
+
+
+def _exposure(prefix: str, facts: Facts, config: Dict[str, str]) -> Result:
+    name = prefix + "_exposure"
+    port = _port(facts.env)
+    on_port = [listener for listener in facts.listeners if listener.port == port]
+    owned = [
+        listener
+        for listener in on_port
+        if not facts.service_pids or listener.pids & facts.service_pids
+    ]
+    others = [listener for listener in on_port if listener not in owned]
+    state, notes, details = OK, [], []
+    if facts.env_world_readable:
+        state = WARN
+        notes.append("service.env is world-readable")
+        details.append(f"Run `chmod 600 {os.path.join(facts.t3_home, 'service.env')}`.")
+    if others:
+        state = max(state, WARN)
+        hosts = ", ".join(_address(listener) for listener in others)
+        notes.append(f"port {port} also held by another process ({hosts})")
+    if not owned:
+        return Result(state, name, "; ".join([f"not listening on port {port}"] + notes), details=details)
+    kinds = []
+    for listener in owned:
+        kind = classify(listener.host)
+        kinds.append(f"{_address(listener)} ({kind})")
+        if kind == "public":
+            state = max(state, int(config["PUBLIC_STATE"]))
+        elif kind == "all interfaces":
+            state = max(state, int(config["WILDCARD_STATE"]))
+    configured = facts.env.get("T3CODE_HOST")
+    if configured and all(listener.host != configured for listener in owned):
+        state = max(state, WARN)
+        notes.append(f"T3CODE_HOST is {configured}")
+    if state != OK and any(classify(listener.host) in ("public", "all interfaces") for listener in owned):
+        details.append("Set T3CODE_HOST to the host's Tailscale address in service.env and restart.")
+    text = "listens on " + ", ".join(kinds) + ("; " + "; ".join(notes) if notes else "")
+    return Result(state, name, text, details=details)
+
+
+def _memory(prefix: str, facts: Facts, config: Dict[str, str]) -> Result:
+    name = prefix + "_memory"
+    metrics = []
+    if facts.memory_current is not None:
+        metrics.append(f"mem_used={facts.memory_current}")
+    extra = f"; OOM score {facts.oom_score_adj}" if facts.oom_score_adj is not None else ""
+    used = f"; using {_bytes(facts.memory_current)}" if facts.memory_current is not None else ""
+    if facts.show is None or not facts.show.get("ControlGroup"):
+        return Result(UNKNOWN, name, "service cgroup unknown", metrics)
+    if not facts.memory_controller:
+        return Result(
+            int(config["UNPROTECTED_STATE"]),
+            name,
+            "memory protection unavailable: the kernel's memory cgroup controller is off" + used,
+            metrics,
+        )
+    if facts.unprotected is not None:
+        return Result(
+            int(config["UNPROTECTED_STATE"]),
+            name,
+            f"memory protection off: {facts.unprotected} grants none" + used + extra,
+            metrics,
+            [f"Run `t3 service protect` as {facts.user}, then `t3 service restart`."],
+        )
+    return Result(OK, name, "memory protection on" + used + extra, metrics)
+
+
+def _port(env: Dict[str, str]) -> int:
+    try:
+        return int(env.get("T3CODE_PORT") or DEFAULT_PORT)
+    except ValueError:
+        return DEFAULT_PORT
+
+
+def _address(listener: Listener) -> str:
+    host = f"[{listener.host}]" if ":" in listener.host else listener.host
+    return f"{host}:{listener.port}"
+
+
+def _duration(seconds: float) -> str:
+    seconds = int(seconds)
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
+
+def _bytes(value: Optional[int]) -> str:
+    size = float(value or 0)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if size < 1024 or unit == "GiB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GiB"
+
+
+# ---------------------------------------------------------------------------------------------
+# Collection (I/O)
+
+
+class Host:
+    """Everything the check reads from the machine, so tests can replace it."""
+
+    cgroup_root = "/sys/fs/cgroup"
+    linger_dir = "/var/lib/systemd/linger"
+
+    def users(self) -> List[pwd.struct_passwd]:
+        return pwd.getpwall()
+
+    def read(self, path: str) -> Optional[str]:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                return handle.read()
+        except OSError:
+            return None
+
+    def mode(self, path: str) -> Optional[int]:
+        try:
+            return os.stat(path).st_mode
+        except OSError:
+            return None
+
+    def exists(self, path: str) -> bool:
+        return os.path.exists(path)
+
+    def run(self, argv: Sequence[str], timeout: float = 10) -> Tuple[int, str, str]:
+        try:
+            done = subprocess.run(
+                list(argv),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
+                cwd="/",
+            )
+            return done.returncode, done.stdout, done.stderr
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return 127, "", str(error)
+
+    def http_get(self, url: str, timeout: float) -> Tuple[bytes, float]:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        started = time.monotonic()
+        with opener.open(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=timeout) as response:
+            body = response.read(1_000_000)
+        return body, time.monotonic() - started
+
+    def monotonic_usec(self) -> Optional[int]:
+        text = self.read("/proc/uptime")
+        return int(float(text.split()[0]) * 1_000_000) if text else None
+
+    def pids_in(self, cgroup_dir: str) -> Set[int]:
+        pids: Set[int] = set()
+        for directory, _, files in os.walk(cgroup_dir):
+            if "cgroup.procs" in files:
+                text = self.read(os.path.join(directory, "cgroup.procs")) or ""
+                pids.update(int(pid) for pid in text.split() if pid.isdigit())
+        return pids
+
+
+def service_users(host: Host, wanted: Sequence[str]) -> List[Tuple[str, str]]:
+    found = []
+    for entry in host.users():
+        if wanted:
+            if entry.pw_name not in wanted:
+                continue
+        elif entry.pw_uid < 1000 or entry.pw_uid == 65534:
+            continue
+        unit = os.path.join(entry.pw_dir, ".config/systemd/user", UNIT)
+        if wanted or host.exists(unit):
+            found.append((entry.pw_name, entry.pw_dir))
+    return found
+
+
+def collect(host: Host, user: str, home: str, timeout: float) -> Facts:
+    unit_text = host.read(os.path.join(home, ".config/systemd/user", UNIT)) or ""
+    t3_home = unit_t3_home(unit_text, home)
+    env_path = os.path.join(t3_home, "service.env")
+    env = parse_kv(host.read(env_path) or "")
+    env_mode = host.mode(env_path)
+
+    code, out, err = host.run(
+        ["systemctl", "--user", "-M", f"{user}@", "show", UNIT, "-p", ",".join(SHOW_PROPERTIES)]
+    )
+    show = parse_show(out) if code == 0 and out.strip() else None
+    show_error = (err.strip().splitlines() or ["no output"])[0] if show is None else ""
+    if show is not None and show.get("LoadState") == "not-found":
+        show = None
+        show_error = "t3code.service is not installed"
+
+    cgroup = (show or {}).get("ControlGroup", "")
+    cgroup_dir = os.path.join(host.cgroup_root, cgroup.strip("/")) if cgroup else ""
+    service_pids = host.pids_in(cgroup_dir) if cgroup_dir else set()
+
+    code, out, _ = host.run(["ss", "-ltnpH"])
+    listeners = parse_ss(out) if code == 0 else []
+
+    port = _port(env)
+    owned = [l for l in listeners if l.port == port and (not service_pids or l.pids & service_pids)]
+    bound = env.get("T3CODE_HOST") or (owned[0].host if owned else "127.0.0.1")
+    probe_url = descriptor_url(bound, port)
+    descriptor, descriptor_error, response_time = None, "", None
+    try:
+        body, response_time = host.http_get(probe_url, timeout)
+        parsed = json.loads(body.decode("utf-8", "replace"))
+        if isinstance(parsed, dict) and parsed.get("serverVersion"):
+            descriptor = parsed
+        else:
+            descriptor_error = "the answer is not a T3 Code environment descriptor"
+            response_time = None
+    except Exception as error:  # noqa: BLE001 - any failure means "no answer"
+        descriptor_error = str(getattr(error, "reason", error)) or type(error).__name__
+
+    controllers = (host.read(os.path.join(host.cgroup_root, "cgroup.controllers")) or "").split()
+    memory_controller = "memory" in controllers
+    unprotected = None
+    if memory_controller and cgroup:
+        parts = [part for part in cgroup.split("/") if part]
+        levels = []
+        for depth in range(1, len(parts) + 1):
+            directory = os.path.join(host.cgroup_root, *parts[:depth])
+            levels.append(
+                (
+                    parts[depth - 1],
+                    (host.read(os.path.join(directory, "memory.low")) or "").strip(),
+                    (host.read(os.path.join(directory, "memory.min")) or "").strip(),
+                )
+            )
+        unprotected = first_unprotected(levels)
+    current_text = (host.read(os.path.join(cgroup_dir, "memory.current")) or "").strip() if cgroup_dir else ""
+    main_pid = int((show or {}).get("MainPID") or 0)
+    oom_text = (host.read(f"/proc/{main_pid}/oom_score_adj") or "").strip() if main_pid > 0 else ""
+
+    uptime = None
+    entered = int((show or {}).get("ActiveEnterTimestampMonotonic") or 0)
+    now = host.monotonic_usec()
+    if entered > 0 and now is not None and now >= entered:
+        uptime = (now - entered) / 1_000_000
+
+    return Facts(
+        user=user,
+        t3_home=t3_home,
+        linger=host.exists(os.path.join(host.linger_dir, user)),
+        show=show,
+        show_error=show_error,
+        env=env,
+        env_world_readable=bool(env_mode is not None and env_mode & 0o004),
+        listeners=listeners,
+        service_pids=service_pids,
+        restart_pending=host.exists(os.path.join(t3_home, "runtime", ".restart-pending")),
+        probe_url=probe_url,
+        descriptor=descriptor,
+        descriptor_error=descriptor_error,
+        response_time=response_time,
+        memory_controller=memory_controller,
+        unprotected=unprotected,
+        memory_current=int(current_text) if current_text.isdigit() else None,
+        oom_score_adj=int(oom_text) if re.fullmatch(r"-?\d+", oom_text) else None,
+        uptime=uptime,
+    )
+
+
+def load_config(host: Host, environ: Dict[str, str]) -> Dict[str, str]:
+    config = dict(DEFAULT_CONFIG)
+    path = os.path.join(environ.get("MK_CONFDIR", "/etc/check_mk"), "t3code.cfg")
+    config.update(parse_kv(host.read(path) or ""))
+    return config
+
+
+def main(host: Optional[Host] = None, environ: Optional[Dict[str, str]] = None, out: Callable[[str], None] = print) -> int:
+    host = host or Host()
+    config = load_config(host, dict(os.environ) if environ is None else environ)
+    timeout = float(config["TIMEOUT"])
+    for user, home in service_users(host, config["USERS"].split()):
+        try:
+            results = evaluate(collect(host, user, home, timeout), config)
+        except Exception as error:  # noqa: BLE001 - one broken host user must not hide the others
+            results = [Result(UNKNOWN, f"t3code_{user}", f"check failed: {type(error).__name__}: {error}")]
+        for result in results:
+            out(result.line())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
