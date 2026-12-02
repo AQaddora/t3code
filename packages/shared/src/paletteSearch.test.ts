@@ -4,14 +4,13 @@ import {
   dampCodeBlockQuality,
   findSearchTokenRanges,
   foldSearchQuery,
-  isOffsetInFencedCodeBlock,
+  maskLargeFencedCodeBlocks,
   pickedQuery,
   projectSearchPathTerm,
   rankMessageMatches,
   rankSearchGroups,
   rankSearchItems,
   recordThreadOpen,
-  resolveScopedMessageQuery,
   messageMatcher,
   scoreSearchTerms,
   scoreThreadSearch,
@@ -674,101 +673,38 @@ describe("lifecycle, automated-thread demotion, and multi-env scope helpers", ()
     ]);
   });
 
-  it("detects fenced code blocks and damps long dump quality without dropping below prefix tier", () => {
-    const text = "Prose mentions search.\n```ts\nconst search = true;\n```\nAfter search.";
-    expect(isOffsetInFencedCodeBlock(text, text.indexOf("search"))).toBe(false);
-    expect(isOffsetInFencedCodeBlock(text, text.indexOf("const search"))).toBe(true);
-    expect(isOffsetInFencedCodeBlock(text, text.indexOf("After search"))).toBe(false);
-    expect(dampCodeBlockQuality(1)).toBe(0.95);
+  it("masks only large fenced code block bodies while preserving offsets and fence info strings", () => {
+    const shortSnippet = "```bash\nredis-cli ping\n```\n\n" + "Long prose. ".repeat(140);
+    expect(maskLargeFencedCodeBlocks(shortSnippet, 800)).toBeNull();
+
+    const bigBody = `${"const line = 1;\n".repeat(60)}const redis = true;\n`;
+    const withProse = `\`\`\`redis\n${bigBody}\`\`\`\nRedis is configured.`;
+    const masked = maskLargeFencedCodeBlocks(withProse, 800);
+    expect(masked).not.toBeNull();
+    expect(masked!.length).toBe(withProse.length);
+    // Fence info string and trailing prose stay intact at their original offsets.
+    expect(masked!.slice(0, 8)).toBe("```redis");
+    const proseOffset = withProse.indexOf("Redis is configured.");
+    expect(masked!.slice(proseOffset)).toBe("Redis is configured.");
+    expect(masked!.includes("const redis")).toBe(false);
+
+    // Damped qualities stay distinct from every real tier and never drop below prefix.
+    expect(dampCodeBlockQuality(1.25)).toBe(1.23);
+    expect(dampCodeBlockQuality(1.1)).toBe(1.08);
+    expect(dampCodeBlockQuality(1.05)).toBe(1.03);
+    expect(dampCodeBlockQuality(1)).toBe(0.98);
     expect(dampCodeBlockQuality(0.8)).toBe(0.8);
   });
 
-  it("trims home directory prefixes from project search paths", () => {
+  it("trims home directory prefixes from project search paths without leaking usernames or dropping middle folders", () => {
     expect(projectSearchPathTerm("/Users/theo/code/t3code")).toBe("code/t3code");
+    expect(projectSearchPathTerm("/Users/theo")).toBe("");
     expect(projectSearchPathTerm("/home/theo/t3code")).toBe("t3code");
+    expect(projectSearchPathTerm("/home/theo")).toBe("");
+    expect(projectSearchPathTerm("/var/home/theo/app")).toBe("app");
+    expect(projectSearchPathTerm("/mnt/c/Users/theo/app")).toBe("app");
     expect(projectSearchPathTerm("C:\\Users\\theo\\dev\\app\\")).toBe("dev/app");
-    expect(projectSearchPathTerm("/work/acme")).toBe("work/acme");
-  });
-
-  it("narrows multi-environment message queries by environment and project tokens", () => {
-    const environmentIds = ["local", "beebox", "mac-studio"];
-    const environmentLabels = { local: "Local", beebox: "BeeBox", "mac-studio": "Mac Studio" };
-    const projectsByEnvironment = {
-      local: [
-        { id: "p-local-t3", title: "t3code" },
-        { id: "p-local-api", title: "api" },
-      ],
-      beebox: [
-        { id: "p-bee-t3", title: "t3code" },
-        { id: "p-bee-other", title: "lakebed" },
-      ],
-      "mac-studio": [{ id: "p-mac-other", title: "lakebed" }],
-    };
-    expect(
-      resolveScopedMessageQuery({
-        query: "beebox compaction",
-        environmentIds,
-        environmentLabels,
-        projectsByEnvironment,
-      }),
-    ).toEqual({ query: "compaction", environmentIds: ["beebox"] });
-    expect(
-      resolveScopedMessageQuery({
-        query: "mac studio compaction",
-        environmentIds,
-        environmentLabels,
-        projectsByEnvironment,
-      }),
-    ).toEqual({ query: "compaction", environmentIds: ["mac-studio"] });
-    expect(
-      resolveScopedMessageQuery({
-        query: "beebox t3code compaction",
-        environmentIds,
-        environmentLabels,
-        projectsByEnvironment,
-      }),
-    ).toEqual({
-      query: "compaction",
-      environmentIds: ["beebox"],
-      projectIdsByEnvironment: { beebox: ["p-bee-t3"] },
-    });
-    expect(
-      resolveScopedMessageQuery({
-        query: "t3code compaction",
-        environmentIds,
-        environmentLabels,
-        projectsByEnvironment,
-      }),
-    ).toEqual({
-      query: "compaction",
-      environmentIds: ["local", "beebox"],
-      projectIdsByEnvironment: { local: ["p-local-t3"], beebox: ["p-bee-t3"] },
-    });
-    // Generic labels, short project names, and quoted phrases stay literal.
-    expect(
-      resolveScopedMessageQuery({
-        query: "local storage",
-        environmentIds,
-        environmentLabels,
-        projectsByEnvironment,
-      }),
-    ).toEqual({ query: "local storage", environmentIds });
-    expect(
-      resolveScopedMessageQuery({
-        query: "api timeout",
-        environmentIds,
-        environmentLabels,
-        projectsByEnvironment,
-      }),
-    ).toEqual({ query: "api timeout", environmentIds });
-    expect(
-      resolveScopedMessageQuery({
-        query: '"beebox compaction"',
-        environmentIds,
-        environmentLabels,
-        projectsByEnvironment,
-      }),
-    ).toEqual({ query: '"beebox compaction"', environmentIds });
+    expect(projectSearchPathTerm("/work/acme/clients/api")).toBe("work/acme/clients/api");
   });
 });
 

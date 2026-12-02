@@ -21,7 +21,7 @@ import {
   THREAD_SEARCH_QUERY_MAX_LENGTH,
   trimAsciiWhitespace,
 } from "@t3tools/contracts";
-import { messageSearchTokens, resolveScopedMessageQuery } from "@t3tools/shared/paletteSearch";
+import { messageSearchTokens } from "@t3tools/shared/paletteSearch";
 import { mergeBranchRefPages, type VcsRefTarget } from "@t3tools/client-runtime/state/vcs";
 import type {
   EnvironmentId,
@@ -120,10 +120,8 @@ export function useThreadSearch(
 ): {
   readonly matches: ReadonlyArray<EnvironmentThreadSearchMatch>;
   readonly query: string;
-  /** Message query after stripping a leading/trailing environment or project qualifier. */
-  readonly messageQuery: string;
   readonly isPending: boolean;
-  /** False while multi-environment responses or older-settled rows are still settling. */
+  /** False until the final response (or settle window) has rendered once, so all timely environments rank fairly. */
   readonly isSettled: boolean;
   /** No environment could run the search for the current query, so an empty result is not "no matches". */
   readonly failed: boolean;
@@ -172,12 +170,13 @@ export function useThreadSearch(
     : { query: "", matches: EMPTY_THREAD_SEARCH_MATCHES };
   // The shown results' rows stay mounted until newer results replace them.
   const shownKey = visible.query === "" ? null : searchKeyOf(visible.query);
-  const [mountedRowsKey, setMountedRowsKey] = useState<string | null>(null);
   const [settledKey, setSettledKey] = useState<string | null>(null);
+  if (settledKey !== null && settledKey !== shownKey) {
+    setSettledKey(null);
+  }
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mounts the shown search results' rows into the thread family registry until newer results replace them
   useEffect(() => {
     if (shownKey === null) return;
-    let active = true;
     const environments = (JSON.parse(shownKey) as [ReadonlyArray<EnvironmentId>])[0];
     const releases = environments.map((environmentId) =>
       threadFamilies.mountRows(
@@ -187,50 +186,33 @@ export function useThreadSearch(
         threadSearch.rows(shownKey, environmentId),
       ),
     );
-    queueMicrotask(() => {
-      if (active) setMountedRowsKey(shownKey);
-    });
     return () => {
-      active = false;
       for (const release of releases) release();
     };
   }, [shownKey]);
   const isShowingCurrentSearch = shownKey !== null && shownKey === searchKey;
-  const rowsPendingMount =
-    isShowingCurrentSearch && result.rows.length > 0 && mountedRowsKey !== shownKey;
-  const awaitingMoreEnvironments =
-    isShowingCurrentSearch && result.isLoading && settledKey !== shownKey;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- locks multi-environment result order after the settle window so late environments cannot jump shown rows
+  // Lock lags by one macrotask after loading ends (so the final environment and
+  // any mounted older-settled rows rank unlocked first) or after the settle window.
+  const settleDelayMs =
+    !isShowingCurrentSearch || settledKey === shownKey
+      ? null
+      : result.isLoading
+        ? THREAD_SEARCH_SETTLE_MS
+        : 0;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- locks multi-environment result order after the final response renders or the settle window expires
   useEffect(() => {
-    if (!awaitingMoreEnvironments || shownKey === null) return;
+    if (settleDelayMs === null || shownKey === null) return;
     const timer = window.setTimeout(() => {
       setSettledKey(shownKey);
-    }, THREAD_SEARCH_SETTLE_MS);
+    }, settleDelayMs);
     return () => {
       window.clearTimeout(timer);
     };
-  }, [awaitingMoreEnvironments, shownKey]);
-  const isSettled = shownKey !== null && !rowsPendingMount && !awaitingMoreEnvironments;
-  const messageQuery =
-    visible.query.length === 0
-      ? ""
-      : resolveScopedMessageQuery({
-          query: visible.query,
-          environmentIds,
-          ...(scope.environmentLabels === undefined
-            ? {}
-            : { environmentLabels: scope.environmentLabels }),
-          ...(scope.projectIdsByEnvironment === undefined
-            ? {}
-            : { projectIdsByEnvironment: scope.projectIdsByEnvironment }),
-          ...(scope.projectsByEnvironment === undefined
-            ? {}
-            : { projectsByEnvironment: scope.projectsByEnvironment }),
-        }).query;
+  }, [settleDelayMs, shownKey]);
+  const isSettled = shownKey !== null && settledKey === shownKey;
   return {
     matches: visible.matches,
     query: visible.query,
-    messageQuery,
     isPending,
     isSettled,
     failed,

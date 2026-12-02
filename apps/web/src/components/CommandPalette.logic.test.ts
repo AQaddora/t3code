@@ -912,6 +912,34 @@ describe("buildThreadActionItems", () => {
     expect(item?.searchTerms.join(" ").toLowerCase()).not.toContain("theo");
     expect(item?.searchTerms.join(" ").toLowerCase()).not.toContain("users");
   });
+
+  it("does not match scratch threads on the 'No project' placeholder title", () => {
+    const scratchProjectId = ProjectId.make("scratch");
+    const items = buildThreadActionItems({
+      threads: [
+        makeThread({
+          id: ThreadId.make("scratch-1"),
+          projectId: scratchProjectId,
+          title: "Quick investigation",
+        }),
+      ],
+      projectByKey: new Map([
+        [`${LOCAL_ENVIRONMENT_ID}:${scratchProjectId}`, { title: "No project", isScratch: true }],
+      ]),
+      icon: null,
+      runThread: async () => undefined,
+    });
+
+    const groups = filterCommandPaletteGroups({
+      activeGroups: [],
+      query: "project",
+      isInSubmenu: false,
+      projectSearchItems: [],
+      threadSearchItems: items,
+    });
+
+    expect(groups).toEqual([]);
+  });
 });
 
 describe("filterPinnedBrowseEntries", () => {

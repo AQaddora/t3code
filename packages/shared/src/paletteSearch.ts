@@ -649,15 +649,15 @@ const NON_ASCII = /[\u0080-\uffff]/;
 // A message token shorter than this must start a word: "fts" is not in "drafts".
 const MESSAGE_WORD_START_LENGTH = 4;
 const MESSAGE_PREFIX = 0.8;
-const CODE_BLOCK_DUMP_PENALTY = 0.05;
+const CODE_BLOCK_DUMP_PENALTY = 0.02;
 
 /**
- * Gently demotes an assistant match that only appears inside a fenced code block
- * of a long message, keeping it inside the word-match tier.
+ * Demotes an assistant match that only appears inside a large fenced code block
+ * without colliding with real match tiers (1.25 / 1.1 / 1.05 / 1.0 / 0.9 / 0.8).
  */
 export function dampCodeBlockQuality(quality: number): number {
   return quality > MESSAGE_PREFIX
-    ? Math.max(MESSAGE_PREFIX, quality - CODE_BLOCK_DUMP_PENALTY)
+    ? Math.max(MESSAGE_PREFIX, Number((quality - CODE_BLOCK_DUMP_PENALTY).toFixed(2)))
     : quality;
 }
 
@@ -756,14 +756,21 @@ export interface MessageMatch {
 
 const FENCE_OPEN = /^[ ]{0,3}(`{3,}|~{3,})/;
 
-/** Whether `offset` sits inside a fenced Markdown code block in `text`. */
-export function isOffsetInFencedCodeBlock(text: string, offset: number): boolean {
-  if (offset <= 0 || (!text.includes("```") && !text.includes("~~~"))) return false;
-  const limit = Math.min(offset, text.length);
+/**
+ * Masks the bodies of fenced Markdown code blocks whose body length is at least
+ * `minBodyChars` with spaces so surrounding prose and opening fence info strings
+ * keep their exact character offsets. Returns `null` when no block qualifies.
+ */
+export function maskLargeFencedCodeBlocks(text: string, minBodyChars: number): string | null {
+  if (text.length < minBodyChars || (!text.includes("```") && !text.includes("~~~"))) {
+    return null;
+  }
+  const spans: Array<{ readonly start: number; readonly end: number }> = [];
   let fenceChar = "";
   let fenceLength = 0;
+  let bodyStart = -1;
   let lineStart = 0;
-  while (lineStart < limit) {
+  while (lineStart < text.length) {
     const newline = text.indexOf("\n", lineStart);
     const lineEnd = newline === -1 ? text.length : newline;
     const line = text.slice(lineStart, lineEnd);
@@ -775,6 +782,7 @@ export function isOffsetInFencedCodeBlock(text: string, offset: number): boolean
         if (marker[0] !== "`" || !line.slice(opened[0].length).includes("`")) {
           fenceChar = marker[0]!;
           fenceLength = marker.length;
+          bodyStart = newline === -1 ? text.length : newline + 1;
         }
       }
     } else {
@@ -784,14 +792,28 @@ export function isOffsetInFencedCodeBlock(text: string, offset: number): boolean
         trimmed[0] === fenceChar &&
         trimmed.replaceAll(fenceChar, "").length === 0
       ) {
+        if (lineStart - bodyStart >= minBodyChars) {
+          spans.push({ start: bodyStart, end: lineStart });
+        }
         fenceChar = "";
         fenceLength = 0;
+        bodyStart = -1;
       }
     }
-    if (newline === -1 || lineEnd >= limit) break;
+    if (newline === -1) break;
     lineStart = lineEnd + 1;
   }
-  return fenceLength > 0;
+  if (fenceLength > 0 && bodyStart !== -1 && text.length - bodyStart >= minBodyChars) {
+    spans.push({ start: bodyStart, end: text.length });
+  }
+  if (spans.length === 0) return null;
+  let masked = "";
+  let cursor = 0;
+  for (const span of spans) {
+    masked += text.slice(cursor, span.start) + " ".repeat(span.end - span.start);
+    cursor = span.end;
+  }
+  return masked + text.slice(cursor);
 }
 
 /**
@@ -1120,10 +1142,7 @@ function threadUsageBoost(thread: ThreadSearchSubject, now: number): number {
   const lifecycle =
     (thread.pinned === true ? PINNED_BOOST : 0) - (thread.settled === true ? SETTLED_PENALTY : 0);
   const affinity = Math.max(0, Math.min(2, thread.contextAffinity ?? 0)) * CONTEXT_AFFINITY_STEP;
-  return Math.max(
-    0.5,
-    Math.min(USE_BOOST_LIMIT, 1 + recency + 0.5 * Math.log2(1 + opens) + lifecycle + affinity),
-  );
+  return Math.min(USE_BOOST_LIMIT, 1 + recency + 0.5 * Math.log2(1 + opens) + lifecycle + affinity);
 }
 
 const REFERENCE_PREFIX_MIN = 8;
@@ -1604,196 +1623,24 @@ export function scoreSearchTerms(
 
 /**
  * Searchable suffix of a workspace path: strips home-directory prefixes like
- * `/Users/name`, `/home/name`, or `C:\Users\name` and keeps at most the last
- * two segments so usernames and root folders do not match every project.
+ * `/Users/name`, `/home/name`, `/var/home/name`, `/mnt/c/Users/name`, `/root`,
+ * or `C:\Users\name` so OS usernames do not match every project.
  */
 export function projectSearchPathTerm(workspaceRoot: string): string {
   const normalized = workspaceRoot.replaceAll("\\", "/").replace(/\/+$/, "");
   const withoutDrive = normalized.replace(/^[A-Za-z]:/, "");
   const segments = withoutDrive.split("/").filter((segment) => segment.length > 0);
   if (segments.length === 0) return "";
-  const first = segments[0]?.toLowerCase();
-  const stripped =
-    (first === "users" || first === "home") && segments.length >= 3
-      ? segments.slice(2)
-      : first === "root" && segments.length >= 2
-        ? segments.slice(1)
-        : segments;
-  return stripped.slice(-2).join("/");
-}
-
-const GENERIC_ENVIRONMENT_TOKENS = new Set(["local", "remote"]);
-const SCOPED_ENV_TOKEN_MIN_LENGTH = 3;
-const SCOPED_PROJECT_TITLE_MIN_LENGTH = 4;
-
-export interface ScopedMessageQueryResult {
-  readonly query: string;
-  readonly environmentIds: ReadonlyArray<string>;
-  readonly projectIdsByEnvironment?: Readonly<Record<string, ReadonlyArray<string>>>;
-}
-
-/**
- * Narrows a multi-environment message search when the query names an environment
- * or project alongside search terms (e.g. `beebox compaction` or `t3code redis`),
- * and restricts environments to those present in `projectIdsByEnvironment`.
- */
-export function resolveScopedMessageQuery(input: {
-  readonly query: string;
-  readonly environmentIds: ReadonlyArray<string>;
-  readonly environmentLabels?: Readonly<Record<string, string>>;
-  readonly projectIdsByEnvironment?: Readonly<Record<string, ReadonlyArray<string>>>;
-  readonly projectsByEnvironment?: Readonly<
-    Record<string, ReadonlyArray<{ readonly id: string; readonly title: string }>>
-  >;
-}): ScopedMessageQueryResult {
-  let environmentIds =
-    input.projectIdsByEnvironment === undefined
-      ? [...input.environmentIds]
-      : input.environmentIds.filter(
-          (environmentId) => (input.projectIdsByEnvironment?.[environmentId]?.length ?? 0) > 0,
-        );
-  let projectIdsByEnvironment = input.projectIdsByEnvironment;
-
-  if (isExactQuery(input.query) || environmentIds.length === 0) {
-    return {
-      query: input.query,
-      environmentIds,
-      ...(projectIdsByEnvironment === undefined ? {} : { projectIdsByEnvironment }),
-    };
+  const lower = segments.map((segment) => segment.toLowerCase());
+  let start = 0;
+  if (lower[0] === "users" || lower[0] === "home") {
+    start = Math.min(2, segments.length);
+  } else if (lower[0] === "root") {
+    start = 1;
+  } else if (lower[0] === "var" && lower[1] === "home") {
+    start = Math.min(3, segments.length);
+  } else if (lower[0] === "mnt" && (lower[1]?.length ?? 0) === 1 && lower[2] === "users") {
+    start = Math.min(4, segments.length);
   }
-
-  const rawTokens = input.query
-    .trim()
-    .split(/\s+/)
-    .filter((token) => token.length > 0);
-  if (rawTokens.length < 2) {
-    return {
-      query: input.query,
-      environmentIds,
-      ...(projectIdsByEnvironment === undefined ? {} : { projectIdsByEnvironment }),
-    };
-  }
-
-  let remaining = rawTokens;
-
-  // Match leading or trailing environment label (full label first, then whole label word).
-  if (environmentIds.length > 1 && input.environmentLabels !== undefined) {
-    const labeled = environmentIds.flatMap((environmentId) => {
-      const label = input.environmentLabels?.[environmentId];
-      const folded = label ? foldWords(label) : "";
-      if (folded.length === 0) return [];
-      const words = new Set(folded.split(" "));
-      return [{ environmentId, folded, words }];
-    });
-    const maxSpan = Math.min(3, remaining.length - 1);
-    let matchedEnv:
-      | { readonly envIds: ReadonlyArray<string>; readonly rest: ReadonlyArray<string> }
-      | undefined;
-    for (let span = maxSpan; span >= 1 && matchedEnv === undefined; span--) {
-      const edges = [
-        { candidate: remaining.slice(0, span), rest: remaining.slice(span) },
-        { candidate: remaining.slice(-span), rest: remaining.slice(0, -span) },
-      ];
-      for (const { candidate, rest } of edges) {
-        const folded = foldWords(candidate.join(" "));
-        if (
-          folded.length < SCOPED_ENV_TOKEN_MIN_LENGTH ||
-          GENERIC_ENVIRONMENT_TOKENS.has(folded) ||
-          messageSearchTokens(rest.join(" ")).long.length === 0
-        ) {
-          continue;
-        }
-        const envIds = labeled
-          .filter((entry) =>
-            span > 1 ? entry.folded === folded : entry.folded === folded || entry.words.has(folded),
-          )
-          .map((entry) => entry.environmentId);
-        if (envIds.length > 0 && envIds.length < environmentIds.length) {
-          matchedEnv = { envIds, rest };
-          break;
-        }
-      }
-    }
-    if (matchedEnv !== undefined) {
-      environmentIds = [...matchedEnv.envIds];
-      remaining = [...matchedEnv.rest];
-      if (projectIdsByEnvironment !== undefined) {
-        const allowed = new Set(environmentIds);
-        projectIdsByEnvironment = Object.fromEntries(
-          Object.entries(projectIdsByEnvironment).filter(([envId]) => allowed.has(envId)),
-        );
-      }
-    }
-  }
-
-  // Match leading or trailing exact project title (>= 4 chars) when it narrows the project set.
-  if (remaining.length >= 2 && input.projectsByEnvironment !== undefined) {
-    const eligibleProjects: Array<{
-      readonly environmentId: string;
-      readonly id: string;
-      readonly foldedTitle: string;
-    }> = [];
-    for (const environmentId of environmentIds) {
-      const allowedIds =
-        projectIdsByEnvironment === undefined
-          ? null
-          : new Set(projectIdsByEnvironment[environmentId] ?? []);
-      for (const project of input.projectsByEnvironment[environmentId] ?? []) {
-        if (allowedIds !== null && !allowedIds.has(project.id)) continue;
-        const foldedTitle = foldWords(project.title);
-        if (foldedTitle.length > 0) {
-          eligibleProjects.push({ environmentId, id: project.id, foldedTitle });
-        }
-      }
-    }
-    if (eligibleProjects.length > 1) {
-      const maxSpan = Math.min(3, remaining.length - 1);
-      let matchedProject:
-        | {
-            readonly byEnv: Record<string, string[]>;
-            readonly envIds: string[];
-            readonly rest: ReadonlyArray<string>;
-          }
-        | undefined;
-      for (let span = maxSpan; span >= 1 && matchedProject === undefined; span--) {
-        const edges = [
-          { candidate: remaining.slice(0, span), rest: remaining.slice(span) },
-          { candidate: remaining.slice(-span), rest: remaining.slice(0, -span) },
-        ];
-        for (const { candidate, rest } of edges) {
-          const folded = foldWords(candidate.join(" "));
-          if (
-            folded.length < SCOPED_PROJECT_TITLE_MIN_LENGTH ||
-            messageSearchTokens(rest.join(" ")).long.length === 0
-          ) {
-            continue;
-          }
-          const hits = eligibleProjects.filter((project) => project.foldedTitle === folded);
-          if (hits.length > 0 && hits.length < eligibleProjects.length) {
-            const byEnv: Record<string, string[]> = {};
-            for (const hit of hits) {
-              (byEnv[hit.environmentId] ??= []).push(hit.id);
-            }
-            matchedProject = {
-              byEnv,
-              envIds: environmentIds.filter((envId) => (byEnv[envId]?.length ?? 0) > 0),
-              rest,
-            };
-            break;
-          }
-        }
-      }
-      if (matchedProject !== undefined) {
-        environmentIds = matchedProject.envIds;
-        projectIdsByEnvironment = matchedProject.byEnv;
-        remaining = [...matchedProject.rest];
-      }
-    }
-  }
-
-  return {
-    query: remaining.join(" "),
-    environmentIds,
-    ...(projectIdsByEnvironment === undefined ? {} : { projectIdsByEnvironment }),
-  };
+  return segments.slice(start).join("/");
 }

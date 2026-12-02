@@ -39,7 +39,6 @@ import {
 } from "@t3tools/client-runtime/state/thread-inbox";
 import { activeThreadSortKey, sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import {
-  buildProjectsByEnvironmentForSearch,
   filterSearchableThreads,
   groupProjectIdsByEnvironment,
   nextShownOrder,
@@ -1247,10 +1246,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           }),
         )
       : undefined;
-  const searchProjectsByEnvironment = buildProjectsByEnvironmentForSearch(
-    projects,
-    connectedEnvironmentIds,
-  );
   const threadSearch = useThreadSearch(connectedEnvironmentIds, threadSearchQuery, {
     ...(scopedProjectGroups.length === 0
       ? {}
@@ -1258,9 +1253,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     ...(searchEnvironmentLabels === undefined
       ? {}
       : { environmentLabels: searchEnvironmentLabels }),
-    ...(Object.keys(searchProjectsByEnvironment).length === 0
-      ? {}
-      : { projectsByEnvironment: searchProjectsByEnvironment }),
   });
   const routeDraftIdForRows = routeTarget?.kind === "draft" ? routeTarget.draftId : null;
   const draftTerminalLabels = useDraftTerminalLabels();
@@ -1451,8 +1443,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         activeProjectId: routeThread?.projectId ?? null,
       }
     : undefined;
-  const searchProjectTitleOf = (thread: EnvironmentThreadShell) =>
-    projectByKey.get(`${thread.environmentId}:${thread.projectId}`)?.title ?? null;
+  const searchProjectTitleOf = (thread: EnvironmentThreadShell) => {
+    const project = projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
+    return project && !project.isScratch ? project.title : null;
+  };
   const searchEnvironmentLabelOf =
     environmentLabelById.size > 1
       ? (thread: EnvironmentThreadShell) => environmentLabelById.get(thread.environmentId) ?? null
@@ -1500,7 +1494,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     { locked: searchHighlightKey !== null || threadSearch.isSettled },
   );
   if (messageOrder !== shownMessageOrder) setShownMessageOrder(messageOrder);
-  const { titleMatches: threadTitleResults, contentMatches: threadContentResults } =
+  const { titleMatches: rawThreadTitleResults, contentMatches: threadContentResults } =
     searchSidebarThreads(
       searchCandidates,
       threadSearchQuery,
@@ -1514,6 +1508,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         ...(activeSearchContext === undefined ? {} : { context: activeSearchContext }),
       },
     );
+  // Keep the unvirtualized sidebar search list bounded when a query matches a large project name.
+  const threadTitleResults = rawThreadTitleResults.slice(0, 50);
   const threadSearchResults = [...threadTitleResults, ...threadContentResults];
   // Only rows listed for their messages show one, and open find on it.
   const threadSearchMatchByKey = new Map(
@@ -1630,7 +1626,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const match = threadSearchMatchByKey.get(
       threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
     );
-    const query = threadSearch.messageQuery;
+    const query = threadSearch.query;
     navigateToThread(ref);
     if (match) openThreadFindOnQuery(scopedThreadKey(ref), findForMessageMatch(match, query));
   };
@@ -3534,7 +3530,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           ) ?? null
                         }
                         searchQuery={threadSearchQuery}
-                        searchMatchQuery={threadSearch.messageQuery}
+                        searchMatchQuery={threadSearch.query}
                         onHighlight={() => setActiveSearchResultIndex(index)}
                         onSelect={() => selectThreadSearchResult(thread)}
                         onContextMenu={handleSearchResultContextMenu}

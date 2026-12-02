@@ -2956,6 +2956,9 @@ function OpenCommandPaletteDialog(props: {
       event.preventDefault();
       highlightClearedRef.current = false;
       setHighlightedItemValue(firstItemValue);
+      if (threadSearchQuery.length > 0) {
+        setInteractedSearchQuery(threadSearchQuery);
+      }
       scrollCommandPaletteRowIntoView(
         resultListRef.current,
         resultRows.rowIndexByItemIndex[0] ?? 0,

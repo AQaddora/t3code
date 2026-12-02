@@ -16,9 +16,9 @@ import {
 } from "@t3tools/client-runtime/state/shell";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import {
-  buildProjectsByEnvironmentForSearch,
   groupProjectIdsByEnvironment,
   threadSearchMatchKey,
+  type ThreadSearchContext,
 } from "@t3tools/client-runtime/state/thread-search";
 import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
@@ -379,10 +379,31 @@ export function HomeScreen(props: HomeScreenProps) {
       }),
     );
   }, [searchEnvironmentIds, searchEnvironmentLabelById]);
-  const searchProjectsByEnvironment = useMemo(
-    () => buildProjectsByEnvironmentForSearch(props.projects, searchEnvironmentIds),
-    [props.projects, searchEnvironmentIds],
+  const searchProjectTitleByKey = useMemo(
+    () =>
+      new Map(
+        props.projects
+          .filter((project) => !project.isScratch)
+          .map(
+            (project) =>
+              [scopedProjectKey(project.environmentId, project.id), project.title] as const,
+          ),
+      ),
+    [props.projects],
   );
+  const searchContext = useMemo<ThreadSearchContext | undefined>(() => {
+    if (selectedThreadKey !== null) {
+      const active = props.threads.find(
+        (thread) => scopedThreadKey(thread.environmentId, thread.id) === selectedThreadKey,
+      );
+      if (active !== undefined) {
+        return { activeEnvironmentId: active.environmentId, activeProjectId: active.projectId };
+      }
+    }
+    return props.selectedEnvironmentId !== null
+      ? { activeEnvironmentId: props.selectedEnvironmentId, activeProjectId: null }
+      : undefined;
+  }, [props.selectedEnvironmentId, props.threads, selectedThreadKey]);
   const v2ProjectTitleByProjectKey = useMemo(
     () =>
       new Map(
@@ -407,15 +428,13 @@ export function HomeScreen(props: HomeScreenProps) {
     ...(searchEnvironmentLabels === undefined
       ? {}
       : { environmentLabels: searchEnvironmentLabels }),
-    ...(Object.keys(searchProjectsByEnvironment).length === 0
-      ? {}
-      : { projectsByEnvironment: searchProjectsByEnvironment }),
   });
   const threadSearchMatchByKey = useThreadListSearchMatches(props.threads, threadSearch, {
-    projectTitleByKey: v2ProjectTitleByProjectKey,
+    projectTitleByKey: searchProjectTitleByKey,
     ...(searchEnvironmentLabelById === undefined
       ? {}
       : { environmentLabelById: searchEnvironmentLabelById }),
+    ...(searchContext === undefined ? {} : { context: searchContext }),
   });
   const handleSettleThread = props.onSettleThread;
   const handleSnoozeThread = props.onSnoozeThread;
@@ -480,10 +499,11 @@ export function HomeScreen(props: HomeScreenProps) {
     projectRefs: v2ScopedProjectGroup === null ? null : v2ScopedProjectGroup.projectRefs,
     searchQuery: props.searchQuery,
     searchMatches: threadSearchMatchByKey,
-    projectTitleByKey: v2ProjectTitleByProjectKey,
+    projectTitleByKey: searchProjectTitleByKey,
     ...(searchEnvironmentLabelById === undefined
       ? {}
       : { environmentLabelById: searchEnvironmentLabelById }),
+    ...(searchContext === undefined ? {} : { searchContext }),
     settlementEnvironmentIds,
     snoozeEnvironmentIds,
     pinReorderEnvironmentIds,
@@ -630,7 +650,7 @@ export function HomeScreen(props: HomeScreenProps) {
               )
             : undefined
         }
-        searchQuery={threadSearch.messageQuery}
+        searchQuery={threadSearch.query}
         onSelectThread={selectThread}
         onOpenThreadPullRequests={handleOpenThreadPullRequests}
         onDeleteThread={handleDeleteThread}

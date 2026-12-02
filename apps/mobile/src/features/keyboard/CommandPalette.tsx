@@ -3,7 +3,6 @@ import { useAtomValue } from "@effect/atom-react";
 import { uuidv4 } from "../../lib/uuid";
 import { useNavigation } from "@react-navigation/native";
 import {
-  buildProjectsByEnvironmentForSearch,
   claimThreadOpen,
   filterSearchableThreads,
   nextShownOrder,
@@ -269,24 +268,23 @@ export function CommandPalette(props: {
     [environments],
   );
   // The palette matches environment names when there are several; older rows must match the same.
-  const environmentLabels =
-    environments.length > 1
-      ? Object.fromEntries(
-          searchEnvironmentIds.flatMap((environmentId) => {
-            const label = savedConnectionsById[environmentId]?.environmentLabel;
-            return label === undefined ? [] : [[environmentId, label]];
-          }),
-        )
-      : undefined;
-  const projectsByEnvironment = useMemo(
-    () => buildProjectsByEnvironmentForSearch(projects, searchEnvironmentIds),
-    [projects, searchEnvironmentIds],
+  const environmentLabels = useMemo(
+    () =>
+      environments.length > 1
+        ? Object.fromEntries(
+            searchEnvironmentIds.flatMap((environmentId) => {
+              const label = savedConnectionsById[environmentId]?.environmentLabel;
+              return label === undefined ? [] : [[environmentId, label]];
+            }),
+          )
+        : undefined,
+    [environments.length, savedConnectionsById, searchEnvironmentIds],
   );
-  const search = useThreadSearch(searchEnvironmentIds, query.startsWith(">") ? "" : query, {
-    limit: 20,
-    ...(environmentLabels === undefined ? {} : { environmentLabels }),
-    ...(Object.keys(projectsByEnvironment).length === 0 ? {} : { projectsByEnvironment }),
-  });
+  const search = useThreadSearch(
+    searchEnvironmentIds,
+    query.startsWith(">") ? "" : query,
+    environmentLabels === undefined ? {} : { environmentLabels },
+  );
   const serverConfigs = useServerConfigs();
   const startTriage = useStartTriage();
   const newTaskFlow = useNewTaskFlow();
@@ -504,7 +502,7 @@ export function CommandPalette(props: {
           searchTerms: [],
           threadSearch: threadSearchSubject(
             thread,
-            project?.title,
+            project?.isScratch ? null : project?.title,
             environments.length > 1 ? environment : null,
             searchContext,
           ),
@@ -743,7 +741,7 @@ export function CommandPalette(props: {
                   selectedKey,
                   firstMessageIndex,
                   contentMatchByKey,
-                  query: search.messageQuery,
+                  query: search.query,
                 }}
                 keyboardShouldPersistTaps="handled"
                 keyExtractor={(item) => item.key}
@@ -784,7 +782,7 @@ export function CommandPalette(props: {
                       index={index}
                       selected={item.key === selectedKey}
                       searchMatch={item.fromMessages ? contentMatchByKey.get(item.key) : undefined}
-                      searchQuery={search.messageQuery}
+                      searchQuery={search.query}
                       onSelect={() => close(() => runResult(item))}
                     />
                   </>

@@ -469,7 +469,7 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
   input: {
     threads: ReadonlyArray<TThread>;
     activeThread?: Pick<Thread, "environmentId" | "id"> & { readonly projectId?: ProjectId | null };
-    projectByKey: ReadonlyMap<string, Pick<Project, "title">>;
+    projectByKey: ReadonlyMap<string, Pick<Project, "title"> & { readonly isScratch?: boolean }>;
     icon: ReactNode;
     renderLeadingContent?: (thread: TThread) => ReactNode;
     renderTrailingContent?: (thread: TThread) => ReactNode;
@@ -500,9 +500,9 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
     : undefined;
 
   return visibleThreads.map((thread) => {
-    const projectTitle = input.projectByKey.get(
-      `${thread.environmentId}:${thread.projectId}`,
-    )?.title;
+    const project = input.projectByKey.get(`${thread.environmentId}:${thread.projectId}`);
+    const projectTitle = project?.title;
+    const searchableProjectTitle = project?.isScratch ? null : projectTitle;
     const descriptionParts: string[] = [];
 
     if (projectTitle) {
@@ -536,7 +536,7 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
             latestUserMessageAt: thread.latestUserMessageAt ?? null,
             opens: thread.opens ?? null,
           },
-          projectTitle,
+          searchableProjectTitle,
           input.environmentLabelOf?.(thread),
           searchContext,
         ),

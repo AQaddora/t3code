@@ -11,7 +11,6 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it } from "vite-plus/test";
 
 import {
-  buildProjectsByEnvironmentForSearch,
   claimThreadOpen,
   createThreadSearchResultsAtomFamily,
   filterSearchableThreads,
@@ -331,7 +330,7 @@ it("filters out subagents, remote delegates, side chats, workflow steps, archive
   expect(filterSearchableThreads(threads).map((thread) => thread.id)).toEqual(["ok"]);
 });
 
-it("skips environments outside projectIdsByEnvironment and narrows queries by environment or project", () => {
+it("skips environments outside projectIdsByEnvironment and intersects with flat projectIds", () => {
   const envC = EnvironmentId.make("env-c");
   const projA = ProjectId.make("proj-a");
   const projB = ProjectId.make("proj-b");
@@ -348,42 +347,24 @@ it("skips environments outside projectIdsByEnvironment and narrows queries by en
   try {
     const projectIdsByEnvironment = groupProjectIdsByEnvironment([
       { environmentId: envA, projectId: projA },
+      { environmentId: envA, projectId: projB },
     ]);
     registry.get(
       search.results(
         makeThreadSearchKey([envA, envB, envC], "compaction", {
           projectIdsByEnvironment,
-          limit: 20,
         }),
       ),
     );
-    expect(inputs).toEqual([[envA, { query: "compaction", projectIds: [projA], limit: 20 }]]);
+    expect(inputs).toEqual([[envA, { query: "compaction", projectIds: [projA, projB] }]]);
 
-    inputs.length = 0;
-    const projectsByEnvironment = buildProjectsByEnvironmentForSearch(
-      [
-        { environmentId: envA, id: projA, title: "t3code" },
-        { environmentId: envB, id: projB, title: "docs" },
-        { environmentId: envB, id: ProjectId.make("scratch"), title: "Scratch", isScratch: true },
-      ],
-      [envA, envB, envC],
-    );
-    registry.get(
-      search.results(
-        makeThreadSearchKey([envA, envB, envC], "beebox compaction", {
-          environmentLabels: { [envA]: "MacBook", [envB]: "BeeBox", [envC]: "Linux" },
-          projectsByEnvironment,
-        }),
-      ),
-    );
-    expect(inputs).toEqual([[envB, { query: "compaction" }]]);
-
+    // If flat projectIds is also passed, per-environment filters stay inside it.
     inputs.length = 0;
     registry.get(
       search.results(
-        makeThreadSearchKey([envA, envB, envC], "t3code compaction", {
-          environmentLabels: { [envA]: "MacBook", [envB]: "BeeBox", [envC]: "Linux" },
-          projectsByEnvironment,
+        makeThreadSearchKey([envA, envB, envC], "compaction", {
+          projectIds: [projA],
+          projectIdsByEnvironment,
         }),
       ),
     );

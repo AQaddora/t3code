@@ -7,6 +7,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2DomainEvent,
@@ -161,6 +162,7 @@ const message = (
     readonly streaming?: boolean;
     readonly createdBy?: "user" | "agent";
     readonly runId?: RunId;
+    readonly scheduledTaskId?: string;
   } = {},
 ): OrchestrationV2DomainEvent => ({
   id: EventId.make(`message:${id}`),
@@ -171,6 +173,9 @@ const message = (
   payload: {
     createdBy: options.createdBy ?? (role === "user" ? "user" : "agent"),
     creationSource: role === "user" ? "web" : "provider",
+    ...(options.scheduledTaskId === undefined
+      ? {}
+      : { scheduledTaskId: ScheduledTaskId.make(options.scheduledTaskId) }),
     id: MessageId.make(id),
     threadId,
     runId: options.runId ?? null,
@@ -715,28 +720,83 @@ it.layer(layerTest)("ThreadSearch", (it) => {
     }),
   );
 
+  it.effect("does not exclude a thread on continuation because of rejected mid-word rows", () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const search = yield* ThreadSearch.ThreadSearch;
+      const sql = yield* SqlClient.SqlClient;
+      const project = ProjectId.make("project:saturation-rejected");
+      const target = ThreadId.make("thread:sat-rejected-target");
+      const filler = ThreadId.make("thread:sat-rejected-filler");
+      yield* createProject(project);
+      yield* Effect.forEach(
+        [
+          thread(target, project),
+          message(target, "sat-target-real", "user", "zqx index notes"),
+          thread(filler, project),
+        ],
+        projections.apply,
+        { discard: true },
+      );
+      // 120 rejected mid-word rows on target plus 1950 real rows on filler saturate pass 0.
+      yield* sql`
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 120)
+          INSERT INTO orchestration_v2_projection_messages
+            (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+          SELECT 'sat-target-mid-' || i, ${target}, 'assistant', 0, ${DateTime.formatIso(at(4))},
+            ${DateTime.formatIso(at(4))}, json_object('text', 'abzqx noise ' || i)
+          FROM n
+        `;
+      yield* sql`
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1950)
+          INSERT INTO orchestration_v2_projection_messages
+            (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+          SELECT 'sat-filler-' || i, ${filler}, 'assistant', 0, ${DateTime.formatIso(at(5))},
+            ${DateTime.formatIso(at(5))}, json_object('text', 'zqx filler ' || i)
+          FROM n
+        `;
+      const { matches } = yield* search.search({ query: "zqx", limit: 5 });
+      assert.include(
+        matches.map((m) => m.threadId),
+        target,
+      );
+    }),
+  );
+
   it.effect(
-    "ranks prose above long fenced code dumps and user threads above untouched automated ones",
+    "ranks prose (including messages with code snippets) above large code dumps and demotes untouched scheduled threads",
     () =>
       Effect.gen(function* () {
         const projections = yield* ProjectionStore.ProjectionStoreV2;
         const search = yield* ThreadSearch.ThreadSearch;
         const project = ProjectId.make("project:quality-damping");
         const prose = ThreadId.make("thread:prose-plover");
+        const codePlusProse = ThreadId.make("thread:code-and-prose-plover");
         const dump = ThreadId.make("thread:dump-plover");
-        const automated = ThreadId.make("thread:auto-plover");
+        const scheduled = ThreadId.make("thread:scheduled-plover");
         yield* createProject(project);
         const longCode = `Summary.\n\`\`\`ts\n${"const filler = 1;\n".repeat(120)}const plover = true;\n\`\`\``;
+        const codeWithTrailingProse = `\`\`\`ts\n${"const filler = 1;\n".repeat(120)}const plover = true;\n\`\`\`\nPlover routing is now configured.`;
         yield* Effect.forEach(
           [
             thread(prose, project),
             message(prose, "prose-plover", "assistant", "We updated plover routing.", {
               minute: 2,
             }),
+            thread(codePlusProse, project),
+            message(codePlusProse, "code-prose-plover", "assistant", codeWithTrailingProse, {
+              minute: 3,
+            }),
             thread(dump, project),
             message(dump, "dump-plover", "assistant", longCode, { minute: 4 }),
-            thread(automated, project, { createdBy: "agent" }),
-            message(automated, "auto-plover", "assistant", "Scheduled plover check passed.", {
+            // User-created scheduled task stamps createdBy: "user" + scheduledTaskId on prompt.
+            thread(scheduled, project, { createdBy: "user" }),
+            message(scheduled, "sched-prompt", "user", "Run nightly check", {
+              minute: 5,
+              createdBy: "user",
+              scheduledTaskId: "task-nightly",
+            }),
+            message(scheduled, "sched-plover", "assistant", "Nightly plover check passed.", {
               minute: 6,
             }),
           ],
@@ -746,8 +806,10 @@ it.layer(layerTest)("ThreadSearch", (it) => {
         const { matches } = yield* search.search({ query: "plover" });
         assert.deepEqual(
           matches.map((m) => m.threadId),
-          [prose, automated, dump],
+          [codePlusProse, prose, scheduled, dump],
         );
+        const codePlusProseMatch = matches.find((m) => m.threadId === codePlusProse);
+        assert.include(codePlusProseMatch?.snippet ?? "", "Plover routing is now configured.");
       }),
   );
 });

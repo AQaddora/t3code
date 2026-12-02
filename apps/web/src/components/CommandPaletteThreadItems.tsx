@@ -1,7 +1,6 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { findForMessageMatch, openThreadFindOnQuery } from "./chat/threadFindStore";
 import {
-  buildProjectsByEnvironmentForSearch,
   claimThreadOpen,
   nextShownOrder,
   type EnvironmentThreadSearchMatch,
@@ -25,7 +24,7 @@ import {
   deriveProviderInstanceEntries,
   type ProviderInstanceEntry,
 } from "../providerInstances";
-import { useDelegatedUnderParent, useProjects, useVisibleThreadShells } from "../state/entities";
+import { useDelegatedUnderParent, useVisibleThreadShells } from "../state/entities";
 import {
   useEnvironmentProviders,
   useEnvironments,
@@ -88,7 +87,6 @@ function PaletteThreadPullRequestNumber({ thread }: { thread: SidebarThreadSumma
 
 function useConnectedThreadSearch(query: string) {
   const { environments } = useEnvironments();
-  const projects = useProjects();
   const { projectEnvironmentLocationById } = useEnvironmentLookups();
   const environmentIds: ReadonlyArray<EnvironmentId> = environments
     .filter((environment) => environment.connection.phase === "connected")
@@ -103,12 +101,11 @@ function useConnectedThreadSearch(query: string) {
           }),
         )
       : undefined;
-  const projectsByEnvironment = buildProjectsByEnvironmentForSearch(projects, environmentIds);
-  return useThreadSearch(environmentIds, query, {
-    limit: 20,
-    ...(environmentLabels === undefined ? {} : { environmentLabels }),
-    ...(Object.keys(projectsByEnvironment).length === 0 ? {} : { projectsByEnvironment }),
-  });
+  return useThreadSearch(
+    environmentIds,
+    query,
+    environmentLabels === undefined ? {} : { environmentLabels },
+  );
 }
 
 type PaletteActiveThread = {
@@ -242,7 +239,6 @@ export function useCommandPaletteThreadItems(input: {
   const itemByValue = new Map(threadItems.map((item) => [item.value, item]));
   const itemForMatch = (match: EnvironmentThreadSearchMatch) =>
     itemByValue.get(`thread:${match.environmentId}:${match.threadId}`);
-  const contentMatchQuery = messageSearch.messageQuery ?? messageSearch.query;
   const rankedMessageItems = rankMessageMatches(
     messageSearch.matches,
     (match) => itemForMatch(match)?.threadSearch,
@@ -264,14 +260,14 @@ export function useCommandPaletteThreadItems(input: {
         threadContentMatch: {
           source: match.source,
           snippet: match.snippet,
-          query: contentMatchQuery,
+          query: messageSearch.query,
         },
         // Opens the thread with find on the word at the matched message, so it is in view.
         run: async () => {
           await item.run();
           openThreadFindOnQuery(
             scopedThreadKey(scopeThreadRef(match.environmentId, match.threadId)),
-            findForMessageMatch(match, contentMatchQuery),
+            findForMessageMatch(match, messageSearch.query),
           );
         },
       },
@@ -283,7 +279,7 @@ export function useCommandPaletteThreadItems(input: {
     messageSearch.query,
     rankedMessageItems.map((item) => item.value),
     PALETTE_MESSAGE_LIMIT,
-    { locked: hasInteractedWithResults || (messageSearch.isSettled ?? true) },
+    { locked: hasInteractedWithResults || messageSearch.isSettled },
   );
   if (order !== shownOrder) setShownOrder(order);
   const messageItemByValue = new Map(rankedMessageItems.map((item) => [item.value, item]));

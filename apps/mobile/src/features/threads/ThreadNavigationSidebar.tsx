@@ -12,9 +12,9 @@ import type {
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 import {
-  buildProjectsByEnvironmentForSearch,
   groupProjectIdsByEnvironment,
   threadSearchMatchKey,
+  type ThreadSearchContext,
 } from "@t3tools/client-runtime/state/thread-search";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { OpenThread } from "../home/HostPressurePill";
@@ -250,10 +250,31 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       }),
     );
   }, [searchEnvironmentIds, searchEnvironmentLabelById]);
-  const searchProjectsByEnvironment = useMemo(
-    () => buildProjectsByEnvironmentForSearch(projects, searchEnvironmentIds),
-    [projects, searchEnvironmentIds],
+  const searchProjectTitleByKey = useMemo(
+    () =>
+      new Map(
+        projects
+          .filter((project) => !project.isScratch)
+          .map(
+            (project) =>
+              [scopedProjectKey(project.environmentId, project.id), project.title] as const,
+          ),
+      ),
+    [projects],
   );
+  const searchContext = useMemo<ThreadSearchContext | undefined>(() => {
+    if (selectedThreadKey !== null) {
+      const active = threads.find(
+        (thread) => scopedThreadKey(thread.environmentId, thread.id) === selectedThreadKey,
+      );
+      if (active !== undefined) {
+        return { activeEnvironmentId: active.environmentId, activeProjectId: active.projectId };
+      }
+    }
+    return options.selectedEnvironmentId !== null
+      ? { activeEnvironmentId: options.selectedEnvironmentId, activeProjectId: null }
+      : undefined;
+  }, [options.selectedEnvironmentId, selectedThreadKey, threads]);
   const threadSearch = useThreadSearch(searchEnvironmentIds, props.searchQuery, {
     ...(selectedProjectScope === null
       ? {}
@@ -263,17 +284,15 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     ...(searchEnvironmentLabels === undefined
       ? {}
       : { environmentLabels: searchEnvironmentLabels }),
-    ...(Object.keys(searchProjectsByEnvironment).length === 0
-      ? {}
-      : { projectsByEnvironment: searchProjectsByEnvironment }),
   });
   // This map reaches LegendList's extraData, which re-renders every row whenever it changes
   // identity; the hook keeps it stable.
   const threadSearchMatchByKey = useThreadListSearchMatches(threads, threadSearch, {
-    projectTitleByKey: projectTitleByProjectKey,
+    projectTitleByKey: searchProjectTitleByKey,
     ...(searchEnvironmentLabelById === undefined
       ? {}
       : { environmentLabelById: searchEnvironmentLabelById }),
+    ...(searchContext === undefined ? {} : { context: searchContext }),
   });
   const selectedProjectKey = selectedProjectScope?.key ?? null;
   const projectByKey = useMemo(() => {
@@ -336,10 +355,11 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     projectRefs: selectedProjectScope === null ? null : selectedProjectScope.projectRefs,
     searchQuery: props.searchQuery,
     searchMatches: threadSearchMatchByKey,
-    projectTitleByKey: projectTitleByProjectKey,
+    projectTitleByKey: searchProjectTitleByKey,
     ...(searchEnvironmentLabelById === undefined
       ? {}
       : { environmentLabelById: searchEnvironmentLabelById }),
+    ...(searchContext === undefined ? {} : { searchContext }),
     settlementEnvironmentIds,
     snoozeEnvironmentIds,
     pinReorderEnvironmentIds,
@@ -518,7 +538,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                   )
                 : undefined
             }
-            searchQuery={threadSearch.messageQuery}
+            searchQuery={threadSearch.query}
             pane="sidebar"
             selected={
               !activeNewTask &&

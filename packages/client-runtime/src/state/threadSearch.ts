@@ -15,7 +15,6 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import {
   foldSearchQuery,
   messageSearchTokens,
-  resolveScopedMessageQuery,
   THREAD_OPEN_DEDUPE_MS,
   type ThreadSearchSubject,
 } from "@t3tools/shared/paletteSearch";
@@ -117,15 +116,7 @@ export const ThreadSearchScope = Schema.Struct({
     Schema.Record(Schema.String, Schema.Array(ProjectId)),
   ),
   environmentLabels: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
-  /** Project titles per environment so `<project> <term>` queries narrow message search. */
-  projectsByEnvironment: Schema.optionalKey(
-    Schema.Record(
-      Schema.String,
-      Schema.Array(Schema.Struct({ id: ProjectId, title: Schema.String })),
-    ),
-  ),
   titlesOnly: Schema.optionalKey(Schema.Boolean),
-  limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 }))),
 });
 export type ThreadSearchScope = typeof ThreadSearchScope.Type;
 
@@ -146,38 +137,6 @@ export function groupProjectIdsByEnvironment(
   for (const [environmentId, ids] of sortedEntries) {
     ids.sort((left, right) => left.localeCompare(right));
     result[environmentId] = ids;
-  }
-  return result;
-}
-
-export function buildProjectsByEnvironmentForSearch(
-  projects: ReadonlyArray<{
-    readonly environmentId: EnvironmentId;
-    readonly id: ProjectId;
-    readonly title: string;
-    readonly archivedAt?: string | null | undefined;
-    readonly isScratch?: boolean | undefined;
-  }>,
-  environmentIds: ReadonlyArray<EnvironmentId>,
-): Readonly<Record<string, ReadonlyArray<{ readonly id: ProjectId; readonly title: string }>>> {
-  const allowed = new Set<string>(environmentIds);
-  const grouped = new Map<string, Array<{ readonly id: ProjectId; readonly title: string }>>();
-  for (const project of projects) {
-    if (!allowed.has(project.environmentId) || project.archivedAt != null || project.isScratch) {
-      continue;
-    }
-    let list = grouped.get(project.environmentId);
-    if (list === undefined) {
-      list = [];
-      grouped.set(project.environmentId, list);
-    }
-    list.push({ id: project.id, title: project.title });
-  }
-  const sortedEntries = [...grouped.entries()].sort(([left], [right]) => left.localeCompare(right));
-  const result: Record<string, Array<{ readonly id: ProjectId; readonly title: string }>> = {};
-  for (const [environmentId, list] of sortedEntries) {
-    list.sort((left, right) => left.id.localeCompare(right.id));
-    result[environmentId] = list;
   }
   return result;
 }
@@ -235,49 +194,36 @@ export function createThreadSearchResultsAtomFamily<E>(options: {
         return { matches: [], isLoading: false, failed: false, rows: EMPTY_SEARCH_ROWS };
       }
 
-      const [environmentIds, rawQuery, scope = {}] = parsedKey.value;
-      const scoped = resolveScopedMessageQuery({
-        query: rawQuery,
-        environmentIds,
-        ...(scope.environmentLabels === undefined
-          ? {}
-          : { environmentLabels: scope.environmentLabels }),
-        ...(scope.projectIdsByEnvironment === undefined
-          ? {}
-          : { projectIdsByEnvironment: scope.projectIdsByEnvironment }),
-        ...(scope.projectsByEnvironment === undefined
-          ? {}
-          : { projectsByEnvironment: scope.projectsByEnvironment }),
-      });
-      const query = scoped.query.length >= 2 ? scoped.query : rawQuery;
+      const [environmentIds, query, scope = {}] = parsedKey.value;
       // The server needs a word of three or more letters to match messages.
       const searchMessages =
         scope.titlesOnly !== true && messageSearchTokens(query).long.length > 0;
+      const flatProjectIds = scope.projectIds === undefined ? null : new Set(scope.projectIds);
       const matches: EnvironmentThreadSearchMatch[] = [];
       const rows: Array<ThreadSearchResultsState["rows"][number]> = [];
       let isLoading = false;
       let asked = 0;
       let failures = 0;
 
-      for (const environmentId of scoped.environmentIds as ReadonlyArray<EnvironmentId>) {
+      for (const environmentId of environmentIds) {
         const before = options.olderSettledBefore
           ? get(options.olderSettledBefore(environmentId))
           : null;
         if (!searchMessages && before === null) continue;
         const label = scope.environmentLabels?.[environmentId];
-        const envProjectIds =
-          scoped.projectIdsByEnvironment !== undefined
-            ? (scoped.projectIdsByEnvironment[environmentId] as
-                | ReadonlyArray<ProjectId>
-                | undefined)
-            : scope.projectIds;
-        if (scoped.projectIdsByEnvironment !== undefined && (envProjectIds?.length ?? 0) === 0) {
-          continue;
+        let envProjectIds: ReadonlyArray<ProjectId> | undefined;
+        if (scope.projectIdsByEnvironment !== undefined) {
+          const perEnv = scope.projectIdsByEnvironment[environmentId];
+          if (perEnv === undefined || perEnv.length === 0) continue;
+          envProjectIds =
+            flatProjectIds === null ? perEnv : perEnv.filter((id) => flatProjectIds.has(id));
+          if (envProjectIds.length === 0) continue;
+        } else {
+          envProjectIds = scope.projectIds;
         }
         const result = get(
           options.getSearchAtom(environmentId, {
             query,
-            ...(scope.limit === undefined ? {} : { limit: scope.limit }),
             ...(envProjectIds === undefined ? {} : { projectIds: envProjectIds }),
             ...(before === null
               ? {}
