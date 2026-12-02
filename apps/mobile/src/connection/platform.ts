@@ -32,27 +32,19 @@ import * as ConnectionStorage from "./storage";
 // Keep gt-react-native / i18n/messages referenced only inside error-formatting branches so
 // inlineRequires never evaluates them on the happy path at cold start.
 function formatSignInRequired(): string {
-  return m(msg("Sign in to {product} to connect this environment.", { product: "T3 Connect" }));
+  return m(msg`Sign in to ${{ product: "T3 Connect" }} to connect this environment.`);
 }
 
 function formatRelaySessionUnavailable(): string {
-  return m(msg("The {product} session is unavailable.", { product: "T3 Connect" }));
+  return m(msg`The ${{ product: "T3 Connect" }} session is unavailable.`);
 }
 
 function formatDeviceIdentityLoadFailed(cause: unknown): string {
-  return m(
-    msg("Could not load the mobile device identity: {cause}", {
-      cause: String(cause),
-    }),
-  );
+  return m(msg`Could not load the mobile device identity: ${{ cause: String(cause) }}`);
 }
 
 function formatSshUnsupported(): string {
-  return m(
-    msg("{feature} environments are only available in the desktop app.", {
-      feature: "SSH",
-    }),
-  );
+  return m(msg`${{ feature: "SSH" }} environments are only available in the desktop app.`);
 }
 
 /** Wake connections on network path changes; online/offline misses Wi-Fi-to-cellular moves. */

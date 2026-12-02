@@ -1,5 +1,5 @@
 import { mFallback, msg } from "gt-i18n";
-import type { MFunctionType } from "gt-i18n/types";
+import type { M } from "gt-i18n";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import {
@@ -138,7 +138,7 @@ function withoutDeferredPullRequests(value: DeferredShellSnapshot): Orchestratio
 const SHELL_SYNCHRONIZATION_ERROR_MESSAGE = msg("Could not synchronize environment data.");
 
 /** @public The shell's sync error in the active language; other messages stay as they are. */
-export function shellErrorText(error: string, resolve: MFunctionType = mFallback): string {
+export function shellErrorText(error: string, resolve: M = mFallback): string {
   return error === SHELL_SYNCHRONIZATION_ERROR_MESSAGE ? resolve(error) : error;
 }
 

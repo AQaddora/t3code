@@ -1,16 +1,15 @@
 import { resolveLocaleSelection } from "@t3tools/client-runtime/locales";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
-import { getReactI18nCache, GTProvider, initializeGT, useLocale } from "gt-react-native";
-import { useEffect, useMemo, type ReactNode } from "react";
-import { Platform, TurboModuleRegistry, View, type TurboModule } from "react-native";
+import { getNativeLocales, GTProvider, initializeGT, useLocale } from "gt-react-native";
+import { useMemo, useState, type ReactNode } from "react";
+import { View } from "react-native";
 
 import { readBootSnapshotSync } from "../persistence/boot-snapshot";
 import { mobilePreferencesAtom } from "../state/preferences";
 import { FormattingLocaleContext } from "./formattingLocale";
 import { ensurePluralRulesLocaleData } from "./intl-polyfills";
 import { DEFAULT_LOCALE, SUPPORTED_LOCALES } from "./locales";
-import { setActiveLocale } from "./messages";
 
 // Committed catalogs, so forks and offline installs never reach GT's CDN. English is the source.
 // Required on demand: Metro runs every statically imported module at startup, and only one
@@ -29,11 +28,6 @@ const CATALOGS: Readonly<Record<string, () => unknown>> = {
 };
 
 type TranslationCatalog = Record<string, unknown>;
-type ReactFulfilledPromise<T> = Promise<T> & {
-  status: "fulfilled";
-  value: T;
-};
-
 /** Loads the bundled catalog and matching FormatJS plural rules synchronously. */
 export function loadBundledCatalogSync(locale: string): TranslationCatalog {
   ensurePluralRulesLocaleData(locale);
@@ -43,66 +37,11 @@ export function loadBundledCatalogSync(locale: string): TranslationCatalog {
   return loaded && typeof loaded === "object" ? (loaded as TranslationCatalog) : {};
 }
 
-/**
- * Wraps a synchronously loaded catalog in a pre-fulfilled React 19 `use()` thenable whose
- * `.catch()` returns itself. gt-react-native's `loadTranslations` chains `.catch(...)` before
- * passing the promise to `use()`, which would otherwise strip the fulfilled status and force an
- * async Suspense abort on Frame 1.
- */
-function fulfilledCatalogPromise(
-  catalog: TranslationCatalog,
-): ReactFulfilledPromise<TranslationCatalog> {
-  const promise = Promise.resolve(catalog) as ReactFulfilledPromise<TranslationCatalog>;
-  promise.status = "fulfilled";
-  promise.value = catalog;
-  promise.catch = () => promise;
-  return promise;
-}
-
-const syncCatalogPromises = new Map<string, ReactFulfilledPromise<TranslationCatalog>>();
-
-function installSynchronousCatalogLoader(): void {
-  const cache = getReactI18nCache() as {
-    loadTranslations?: (locale: string) => Promise<TranslationCatalog>;
-    updateTranslations?: (snapshot: Record<string, TranslationCatalog>) => void;
-  };
-  cache.loadTranslations = (locale: string) => {
-    const existing = syncCatalogPromises.get(locale);
-    if (existing) return existing;
-    const catalog = loadBundledCatalogSync(locale);
-    if (locale !== DEFAULT_LOCALE) {
-      cache.updateTranslations?.({ [locale]: catalog });
-    }
-    const resolved = fulfilledCatalogPromise(catalog);
-    syncCatalogPromises.set(locale, resolved);
-    return resolved;
-  };
-}
-
 initializeGT({
   defaultLocale: DEFAULT_LOCALE,
   locales: [...SUPPORTED_LOCALES],
   loadTranslations: async (locale: string) => loadBundledCatalogSync(locale),
-  // Loaded catalogs never go stale; GT's default 60 s expiry would only reload the same file.
-  cacheExpiryTime: null,
 });
-installSynchronousCatalogLoader();
-
-// Read the device languages from gt-react-native's own native module: GT's getLocale() prefers
-// the last locale passed to GTProvider, which it persists, so it can't express "system".
-function readSystemLocales(): ReadonlyArray<string> {
-  try {
-    const locales =
-      TurboModuleRegistry.get<{ getNativeLocales(): string[] } & TurboModule>(
-        "GtReactNative",
-      )?.getNativeLocales() ?? [];
-    // On iOS the first entry is NSLocale.currentLocale, whose language is the app's bundle
-    // localization (English only), not the user's; preferredLanguages follow it.
-    return Platform.OS === "ios" ? locales.slice(1) : locales;
-  } catch {
-    return [];
-  }
-}
 
 export function useLanguagePreference(): string {
   const preferences = useAtomValue(mobilePreferencesAtom);
@@ -115,10 +54,11 @@ export function useLanguagePreference(): string {
 /** Translates the app into the saved language; "system" follows the device. Mounted once in App. */
 export function I18nProvider(props: { readonly children: ReactNode }) {
   const language = useLanguagePreference();
-  const selection = useMemo(() => {
+  const { catalogLocale, formattingLocale } = useMemo(() => {
     const resolved = resolveLocaleSelection(
       language,
-      readSystemLocales(),
+      // The device languages, not GT's getLocale(): that answers with the language on screen.
+      getNativeLocales(),
       SUPPORTED_LOCALES,
       DEFAULT_LOCALE,
     );
@@ -126,18 +66,29 @@ export function I18nProvider(props: { readonly children: ReactNode }) {
     return resolved;
   }, [language]);
   return (
-    <GTProvider locale={selection.catalogLocale} fallback={<View className="flex-1 bg-screen" />}>
-      <ActiveLocale />
-      <FormattingLocaleContext value={selection.formattingLocale}>
+    <GTProvider locale={catalogLocale} fallback={<View className="flex-1 bg-screen" />}>
+      <DisplayedLocale catalogLocale={catalogLocale} formattingLocale={formattingLocale}>
         {props.children}
-      </FormattingLocaleContext>
+      </DisplayedLocale>
     </GTProvider>
   );
 }
 
-function ActiveLocale() {
-  const locale = useLocale();
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- call-time m() outside React reads the committed locale, whose catalog GT has loaded
-  useEffect(() => setActiveLocale(locale), [locale]);
-  return null;
+/**
+ * GT keeps the current language on screen while another one's catalog loads, or when it fails to.
+ * Dates follow the language on screen, not the one that was asked for.
+ */
+function DisplayedLocale(props: {
+  readonly catalogLocale: string;
+  readonly formattingLocale: string;
+  readonly children: ReactNode;
+}) {
+  const displayedLocale = useLocale();
+  const [formattingLocale, setFormattingLocale] = useState(props.formattingLocale);
+  if (displayedLocale === props.catalogLocale && formattingLocale !== props.formattingLocale) {
+    setFormattingLocale(props.formattingLocale);
+  }
+  return (
+    <FormattingLocaleContext value={formattingLocale}>{props.children}</FormattingLocaleContext>
+  );
 }

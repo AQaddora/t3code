@@ -6,12 +6,11 @@ import {
   hostPressureRanking,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
-import { msg, type useGT } from "gt-react-native";
+import { useGT } from "gt-react-native";
 import { Pressable } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
 import * as Dialog from "../../components/ui/Dialog";
-import { m } from "../../i18n/messages";
 import { environmentPresentations } from "../../state/presentation";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { hostPressureAgentUsage } from "../home/hostPressureAgentUsage";
@@ -27,12 +26,6 @@ export interface HostPressureCulpritEntry {
 }
 
 const EMPTY_CULPRITS: ReadonlyMap<string, HostPressureCulpritEntry> = Object.freeze(new Map());
-
-const MEMORY_TITLE = msg("Memory is slowing agents down");
-const OVERLOADED_TITLE = msg("Machine overloaded");
-
-const resolveHostPressureText = ((text: string, options?: Parameters<typeof m>[1]) =>
-  m(text, options)) as ReturnType<typeof useGT>;
 
 type EnvironmentPresentationsMap =
   typeof environmentPresentations.presentationsAtom extends Atom.Atom<infer T> ? T : never;
@@ -65,37 +58,26 @@ export const hostPressureCulpritsByThreadAtom = Atom.make((get) => {
   return culprits ?? EMPTY_CULPRITS;
 }).pipe(Atom.withLabel("mobile:host-pressure-culprits-by-thread"));
 
-function formatThreadHostPressureNote(culprit: HostPressureCulpritEntry): ThreadHostPressureNote {
-  const usage = hostPressureAgentUsage(resolveHostPressureText, culprit.agent, culprit.rankedBy);
-  return culprit.rankedBy === "memory"
-    ? {
-        title: m(MEMORY_TITLE),
-        detail: m(
-          msg("Using {usage} while memory is slowing agents down. Stopping it helps the rest.", {
-            usage,
-          }),
-        ),
-      }
-    : {
-        title: m(OVERLOADED_TITLE),
-        detail: m(
-          msg("Using {usage} while this machine is overloaded. Stopping it helps the rest.", {
-            usage,
-          }),
-        ),
-      };
-}
-
 /** Set while the thread's agent is among the heaviest on a connected machine short on memory or CPU. */
 export function useThreadHostPressureNote(
   environmentId: EnvironmentId,
   threadId: ThreadId,
 ): ThreadHostPressureNote | null {
+  const gt = useGT();
   const culprit = useAtomValue(hostPressureCulpritsByThreadAtom, (map) =>
     map.size === 0 ? null : (map.get(`${environmentId}\0${threadId}`) ?? null),
   );
   if (culprit === null) return null;
-  return formatThreadHostPressureNote(culprit);
+  const usage = hostPressureAgentUsage(gt, culprit.agent, culprit.rankedBy);
+  return culprit.rankedBy === "memory"
+    ? {
+        title: gt`Memory is slowing agents down`,
+        detail: gt`Using ${{ usage }} while memory is slowing agents down. Stopping it helps the rest.`,
+      }
+    : {
+        title: gt`Machine overloaded`,
+        detail: gt`Using ${{ usage }} while this machine is overloaded. Stopping it helps the rest.`,
+      };
 }
 
 export function showThreadHostPressureNote(note: ThreadHostPressureNote) {

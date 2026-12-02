@@ -4,7 +4,6 @@ import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 import { useLocale, useMessages } from "gt-react-native";
 import { useMemo, useSyncExternalStore } from "react";
 
-import { keepMarked } from "../../i18n/messages";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../../state/olderSettledShelf";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
@@ -92,6 +91,8 @@ export function useThreadListV2(input: {
   readonly selectedThreadKey: string | null;
   readonly deferSecondaryWork?: boolean;
 }) {
+  // Rows hold resolved text, so two builds of an unchanged row compare equal; a language switch rebuilds them.
+  const messages = useMessages();
   const { threads, workingShelfEnabled, deferSecondaryWork = false } = input;
   const unarchivedThreads = useMemo(
     () => threads.filter((thread) => thread.archivedAt === null),
@@ -311,7 +312,7 @@ export function useThreadListV2(input: {
         queuedThreadKeys: input.queuedThreadKeys,
         moveAvailability,
         shelfPreferencesLoading: !input.shelfPreferencesLoaded,
-        resolve: keepMarked,
+        resolve: messages,
         ...(deferSecondaryWork ? { maxItems: 20 } : {}),
       }),
     [
@@ -326,6 +327,7 @@ export function useThreadListV2(input: {
       moveAvailability,
       input.shelfPreferencesLoaded,
       deferSecondaryWork,
+      messages,
     ],
   );
   return { layout, items, contentOnlyThreadKeys, olderSettledShelf };

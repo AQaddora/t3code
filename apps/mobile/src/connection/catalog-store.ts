@@ -27,17 +27,17 @@ type CatalogErrorOperation = "decode" | "encode" | "load" | "save" | "delete" | 
 function formatCatalogError(operation: CatalogErrorOperation, cause: string): string {
   switch (operation) {
     case "decode":
-      return m(msg("Could not decode the local connection catalog: {cause}"), { cause });
+      return m(msg`Could not decode the local connection catalog: ${{ cause }}`);
     case "encode":
-      return m(msg("Could not encode the local connection catalog: {cause}"), { cause });
+      return m(msg`Could not encode the local connection catalog: ${{ cause }}`);
     case "load":
-      return m(msg("Could not load the local connection catalog: {cause}"), { cause });
+      return m(msg`Could not load the local connection catalog: ${{ cause }}`);
     case "save":
-      return m(msg("Could not save the local connection catalog: {cause}"), { cause });
+      return m(msg`Could not save the local connection catalog: ${{ cause }}`);
     case "delete":
-      return m(msg("Could not delete the local connection catalog: {cause}"), { cause });
+      return m(msg`Could not delete the local connection catalog: ${{ cause }}`);
     case "migrate":
-      return m(msg("Could not migrate the local connection catalog: {cause}"), { cause });
+      return m(msg`Could not migrate the local connection catalog: ${{ cause }}`);
   }
 }
 
